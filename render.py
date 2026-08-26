@@ -14,6 +14,8 @@ import csv
 import datetime
 import html
 import os
+import re
+from collections import defaultdict
 
 BREF_URL = "https://www.baseball-reference.com/players/{initial}/{id}.shtml"
 FG_URL = "https://www.fangraphs.com/statss.aspx?playerid={id}"
@@ -32,6 +34,35 @@ BUCKETS = ("bat", "sp", "rp")
 # columns compared by absolute value rather than signed value
 ABS_COLS = {"delta"}
 
+# StatsAPI position codes that mean "this person pitches for a living".
+# TWP is its two-way designation -- Ohtani carries it, which is a cleaner signal
+# than any innings threshold could be.
+PITCHING_POS = {"P", "TWP"}
+
+# Spoken names for each position code, folded into the search index so that
+# "catcher", "catch" and "cat" all find catchers. Searching the bare code is
+# useless for the one-letter ones -- "c" matches half the league's surnames and
+# every Chicago and Cincinnati player. Plurals are spelled out because the match
+# is a substring test: "catcher" does not contain "catchers".
+POS_WORDS = {
+    "C":    "c catcher catchers backstop",
+    "1B":   "1b first base firstbase baseman 1st inf infield infielder infielders",
+    "2B":   "2b second base secondbase baseman 2nd inf infield infielder infielders middle",
+    "3B":   "3b third base thirdbase baseman 3rd hot corner inf infield infielder infielders",
+    "SS":   "ss shortstop shortstops short stop inf infield infielder infielders middle",
+    "LF":   "lf left field leftfield leftfielder of outfield outfielder outfielders corner",
+    "CF":   "cf center field centerfield centerfielder centre of outfield outfielder outfielders up the middle",
+    "RF":   "rf right field rightfield rightfielder of outfield outfielder outfielders corner",
+    "OF":   "of outfield outfielder outfielders",
+    "IF":   "if inf infield infielder infielders utility",
+    "DH":   "dh designated hitter hitters",
+    "P":    "p pitcher pitchers",
+    "SP":   "sp starter starters starting pitcher pitchers rotation",
+    "ACE":  "ace aces sp starter starters starting pitcher pitchers rotation number one no1",
+    "RP":   "rp reliever relievers relief pitcher pitchers bullpen pen",
+    "UTIL": "util utility",
+}
+
 DIVISIONS = {
     "ALE": ["BAL", "BOS", "NYY", "TBR", "TOR"],
     "ALC": ["CHW", "CLE", "DET", "KCR", "MIN"],
@@ -41,6 +72,118 @@ DIVISIONS = {
     "NLW": ["ARI", "COL", "LAD", "SDP", "SFG"],
 }
 TEAM_DIV = {t: d for d, ts in DIVISIONS.items() for t in ts}
+
+
+ACE_TOP_N = 15          # avgWAR rank that qualifies outright
+ACE_PCTILE = 15.0       # "top 15%" for innings, ERA and xFIP
+ACE_CRITERIA_NEEDED = 2
+
+
+def mark_aces(rows):
+    """
+    Flag starters as aces.
+
+    Qualify by clearing any two of: best starter on the team by any of the three
+    WAR figures, top 15% of starters in innings, in ERA, or in xFIP. Or outright
+    by finishing top 15 among starters in avgWAR.
+
+    Only pure SP are eligible and only they form the comparison pool -- a
+    swingman is not an ace, and leaving swingmen in would drag the innings
+    distribution down and make the innings test too easy to clear.
+
+    Stints are aggregated per player, so a starter traded in July is measured on
+    his season rather than on two half seasons. Innings and WAR add exactly; ERA
+    and xFIP are innings-weighted, which is an approximation, but it only ever
+    decides which side of a threshold someone falls on.
+    """
+    sp = [r for r in rows if (r.get("_plabel") or "") == "SP"]
+    if len(sp) < 30:
+        return 0
+
+    agg = {}
+    for r in sp:
+        a = agg.setdefault(r["mlbam_id"], {"ip": 0.0, "war": 0.0, "erw": 0.0,
+                                           "xfw": 0.0, "eip": 0.0, "xip": 0.0,
+                                           "rows": []})
+        ip = fnum(r.get("IP")) or 0.0
+        a["ip"] += ip
+        a["war"] += fnum(r.get("avgWAR")) or 0.0
+        if fnum(r.get("ERA")) is not None:
+            a["erw"] += fnum(r["ERA"]) * ip
+            a["eip"] += ip
+        if fnum(r.get("xFIP")) is not None:
+            a["xfw"] += fnum(r["xFIP"]) * ip
+            a["xip"] += ip
+        a["rows"].append(r)
+    for a in agg.values():
+        a["era"] = a["erw"] / a["eip"] if a["eip"] else None
+        a["xfip"] = a["xfw"] / a["xip"] if a["xip"] else None
+
+    ip_cut = pctile(sorted(a["ip"] for a in agg.values()), 100 - ACE_PCTILE)
+    eras = sorted(a["era"] for a in agg.values() if a["era"] is not None)
+    xfips = sorted(a["xfip"] for a in agg.values() if a["xfip"] is not None)
+    era_cut = pctile(eras, ACE_PCTILE) if eras else None
+    xfip_cut = pctile(xfips, ACE_PCTILE) if xfips else None
+
+    # best starter on each club, by any of the three WAR figures
+    best = set()
+    for key in ("avgWAR", "fWAR", "bWAR"):
+        by_team = defaultdict(list)
+        for r in sp:
+            v = fnum(r.get(key))
+            if v is not None:
+                by_team[r.get("team")].append((v, r["mlbam_id"]))
+        for team, vals in by_team.items():
+            if vals:
+                best.add(max(vals)[1])
+
+    top_war = {pid for pid, _ in sorted(agg.items(), key=lambda kv: -kv[1]["war"])[:ACE_TOP_N]}
+
+    n = 0
+    for pid, a in agg.items():
+        met = sum([
+            pid in best,
+            ip_cut is not None and a["ip"] >= ip_cut,
+            era_cut is not None and a["era"] is not None and a["era"] <= era_cut,
+            xfip_cut is not None and a["xfip"] is not None and a["xfip"] <= xfip_cut,
+        ])
+        if met >= ACE_CRITERIA_NEEDED or pid in top_war:
+            n += 1
+            for r in a["rows"]:
+                r["_plabel"] = "ACE"
+    return n
+
+
+def read_aliases(path="search_aliases.csv"):
+    """
+    Hand-added search terms, keyed to a player name.
+
+    For things the data cannot know: that the Rogers brothers are twins, that
+    Tyler throws submarine. Columns are term,player,note -- one row per pair, so
+    a term can point at several players and a player can collect several terms.
+    """
+    out = defaultdict(list)
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                term = (row.get("term") or "").strip()
+                who = norm_key(row.get("player") or "")
+                if term and who and not term.startswith("#"):
+                    out[who].append(term)
+    except OSError:
+        pass
+    return out
+
+
+def norm_key(s):
+    """Fold a name for matching: no accents, no punctuation, lowercase."""
+    try:
+        import unicodedata
+        s = "".join(c for c in unicodedata.normalize("NFD", s)
+                    if unicodedata.category(c) != "Mn")
+    except Exception:
+        pass
+    return re.sub(r"[^a-z0-9 ]", "", s.lower()).strip()
 
 
 def read_overrides(path="positions.csv"):
@@ -73,6 +216,14 @@ VIEWS = {
             "wrc", "opsp", "ops", "iso", "bbpct", "kpct", "def", "bsr", "wpa"],
     "pit": ["team", "pos", "age", "g", "ip", "fwar", "bwar", "delta", "avg",
             "era", "erap", "fip", "xfip", "kpctp", "bbpctp", "hr9", "lob", "wpa"],
+    # A starter is judged on workload and run prevention over long outings, so
+    # innings per start earns a slot. A reliever's line is short enough that
+    # sequencing dominates it, which is what strand rate measures -- the same
+    # number means something different in the two roles.
+    "SP":  ["team", "age", "g", "ip", "ipg", "fwar", "bwar", "delta", "avg",
+            "era", "erap", "fip", "xfip", "kpctp", "bbpctp", "hr9", "wpa"],
+    "RP":  ["team", "age", "g", "ip", "fwar", "bwar", "delta", "avg",
+            "era", "erap", "fip", "xfip", "kpctp", "bbpctp", "lob", "hr9", "wpa"],
     "all": ["team", "pos", "age", "g", "pa", "ip", "fwar", "bwar", "delta",
             "avg", "wrc", "opsp", "era", "erap"],
 }
@@ -87,6 +238,7 @@ SHADE = {
     "G":      (BUCKETS, "hi"),
     "PA":     (("bat",), "hi"),
     "IP":     (("sp", "rp"), "hi"),
+    "IP_G":   (("sp", "rp"), "hi"),
     "fWAR":   (BUCKETS, "hi"),
     "bWAR":   (BUCKETS, "hi"),
     "avgWAR": (BUCKETS, "hi"),
@@ -133,6 +285,7 @@ SPEC = [
     ("G",           "G",       "n hide-sm", "g",     0,    True,  True),
     ("PA",          "PA",      "n hide-sm", "pa",    0,    True,  True),
     ("IP",          "IP",      "n hide-sm", "ip",    1,    True,  True),
+    ("IP_G",        "IP/G",    "n hide-sm", "ipg",   2,    False, False),
     ("fWAR",        "fWAR",    "n",         "fwar",  1,    True,  True),
     ("bWAR",        "bWAR",    "n",         "bwar",  1,    True,  True),
     ("delta",       "&Delta;", "n",         "delta", 1,    True,  True),
@@ -221,6 +374,10 @@ h1 .season { color:var(--teal); font-weight:700; }
 .chips button[aria-pressed="true"] { background:var(--teal); border-color:var(--teal); color:#fff; }
 .chips button:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
 .chips .div { opacity:.55; margin:0 2px; }
+#roles[hidden] { display:none; }
+#roles { margin-top:6px; }
+#roles .lbl { font-size:11px; text-transform:uppercase; letter-spacing:.05em;
+  color:var(--muted); margin-right:3px; }
 .colbtn { font:inherit; font-size:12.5px; padding:7px 11px; cursor:pointer; color:var(--teal);
   background:var(--teal-soft); border:1px solid var(--teal); border-radius:6px; white-space:nowrap; }
 .colbtn:hover { background:var(--teal); color:#fff; }
@@ -363,14 +520,15 @@ const TOTAL = rows.length;
 function norm(s){ return s.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').toLowerCase(); }
 rows.forEach(r => r.dataset.hay = norm(r.dataset.search));
 
-let roleFilter = null, grpFilter = '';
+let roleFilter = null, grpFilter = '', proleFilter = '';
 function filter(){
   const term = norm(q.value.trim());
   let shown = 0;
   rows.forEach(r => {
     const hit = (!term || r.dataset.hay.includes(term)) &&
                 (!roleFilter || r.dataset.roles.includes(roleFilter)) &&
-                (!grpFilter || r.dataset.grp.split(' ').includes(grpFilter));
+                (!grpFilter || r.dataset.grp.split(' ').includes(grpFilter)) &&
+                (!proleFilter || r.dataset.roles.split(' ').includes(proleFilter));
     r.hidden = !hit; if (hit) shown++; });
   teamRows.forEach(tr => {
     let n = 0, el = tr.nextElementSibling;
@@ -380,7 +538,7 @@ function filter(){
     }
     tr.hidden = n === 0;
   });
-  count.textContent = (term || roleFilter || grpFilter)
+  count.textContent = (term || roleFilter || grpFilter || proleFilter)
     ? shown + ' of ' + TOTAL : TOTAL + ' players';
 }
 q.addEventListener('input', filter);
@@ -492,8 +650,26 @@ try {
 
 const VIEWS = __VIEWS__;
 const viewBtns = Array.from(document.querySelectorAll('.views button'));
+const roleBar = document.getElementById('roles');
+const proleBtns = Array.from(roleBar.querySelectorAll('button'));
+proleBtns.forEach(b => b.addEventListener('click', () => {
+  proleFilter = b.dataset.prole;
+  proleBtns.forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+  // starters and relievers want different columns; "all pitchers" goes back
+  // to the shared set
+  const preset = VIEWS[proleFilter] || VIEWS['pit'];
+  boxes.forEach(x => x.checked = preset.includes(x.dataset.col));
+  applyCols();
+  filter();
+}));
+
 function setView(v){
   roleFilter = (v === 'all') ? null : v;
+  roleBar.hidden = (v !== 'pit');
+  if (v !== 'pit') {
+    proleFilter = '';
+    proleBtns.forEach(o => o.setAttribute('aria-pressed', String(o.dataset.prole === '')));
+  }
   const want = VIEWS[v];
   boxes.forEach(b => b.checked = want.includes(b.dataset.col));
   viewBtns.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
@@ -618,10 +794,17 @@ def pctile(sorted_vals, p):
 
 
 def bucket_of(row):
-    """bat / sp / rp. Starters split from relievers at 10 starts."""
+    """
+    Which distribution a row is shaded against: bat / sp / rp.
+
+    Keyed to the same classification the Pos column displays, so a player never
+    reads "RP" while being coloured against starters. Swingmen shade with
+    starters, since they have to fall in one distribution even though they show
+    up under both filters.
+    """
     if (row.get("pos") or "") != "P":
         return "bat"
-    return "sp" if (fnum(row.get("GS")) or 0) >= 10 else "rp"
+    return "rp" if (row.get("_plabel") or "") == "RP" else "sp"
 
 
 def qualifies(row, bucket):
@@ -732,7 +915,45 @@ def render(rows, season, out_path, shade=True):
 
     # FanGraphs' player-page URLs carry a multi-position label (DH/OF, 2B/3B/SS)
     # which is strictly better than the StatsAPI single primary position.
+    # Innings per appearance separates the three pitcher roles more honestly than
+    # a start count does: an opener racks up "starts" of one inning, and a
+    # swingman's start share swings wildly with roster need. What a pitcher is
+    # asked to do in an outing is the stable signal.
+    for r in rows:
+        g, ip = fnum(r.get("G")), fnum(r.get("IP"))
+        r["IP_G"] = round(ip / g, 2) if g and ip else ""
+        r["_prole"] = ""      # filter tags; "SP RP" puts a swingman in both lists
+        r["_plabel"] = ""     # what the Pos column shows
+        if not ip:
+            continue
+        # A position player who threw a mop-up inning is not a reliever. Rather
+        # than guess an innings threshold, use the roster designation: StatsAPI
+        # marks genuine two-way players TWP. Everyone else with innings is a
+        # catcher finishing a blowout -- the leaders top out around 8 IP, which
+        # no sane threshold separates from a part-time two-way player anyway.
+        if (r.get("pos") or "") not in PITCHING_POS:
+            continue
+        per = ip / g if g else 0
+        share = (fnum(r.get("GS")) or 0) / g if g else 0
+        # Two signals, each carrying what the other cannot. Innings per
+        # appearance gives the shape of the usage; the start share gives whether
+        # starting is part of the job at all. Alone, IP/appearance calls a
+        # multi-inning reliever a swingman, and start share calls an opener a
+        # starter -- an opener is announced first and throws one inning.
+        #
+        # The middle is overlap rather than a third role: these pitchers get both
+        # tags, so they appear under Starters and under Relievers.
+        if share >= 0.8 and per >= 3.5:
+            r["_prole"], r["_plabel"] = "SP", "SP"
+        elif share <= 0.05:
+            r["_prole"], r["_plabel"] = "RP", "RP"
+        else:
+            r["_prole"], r["_plabel"] = "SP RP", "SP/RP"
+
+    n_ace = mark_aces(rows)
     overrides = read_overrides()
+    aliases = read_aliases()
+    seen_alias = set()
     n_over = 0
     for r in rows:
         key_id = str(r.get("mlbam_id", "")).strip().lower()
@@ -740,12 +961,21 @@ def render(rows, season, out_path, shade=True):
         if key_id in overrides or key_nm in overrides:
             r["pos_display"] = overrides.get(key_id) or overrides[key_nm]
             n_over += 1
-        elif r.get("fg_pos"):
-            r["pos_display"] = r["fg_pos"]
         else:
-            r["pos_display"] = r.get("pos", "")
+            base = r.get("fg_pos") or r.get("pos") or ""
+            lab = r.get("_plabel") or ""
+            if lab and base in ("P", ""):
+                base = lab
+            elif lab:
+                # Two-way: keep the bat position and add one pitching role.
+                # "DH/SP/RP" is too much for a table cell, so the compound
+                # swing label collapses to whichever end it leans.
+                base = "{}/{}".format(base, "SP" if "SP" in lab else "RP")
+            r["pos_display"] = base
     if overrides:
         print("  {} position overrides applied from positions.csv".format(n_over))
+    if n_ace:
+        print("  {} starters flagged ACE".format(n_ace))
 
     # A row is a hitter, a pitcher, or both. Ohtani is both and shows up in
     # either view rather than being forced into one.
@@ -755,6 +985,8 @@ def render(rows, season, out_path, shade=True):
             roles.append("bat")
         if (fnum(r.get("IP")) or 0) > 0 or r.get("ERA") not in ("", None):
             roles.append("pit")
+        if r.get("_prole"):
+            roles.extend(r["_prole"].split())
         r["_roles"] = " ".join(roles) or "bat"
         # League is derived from the division rather than read from the lg
         # column, so the two can never disagree and a blank lg cannot silently
@@ -848,8 +1080,22 @@ def render(rows, season, out_path, shade=True):
 
             cells.append('<td class="{} c-{}{}">{}</td>'.format(cls, sk, sc, inner))
 
-        search = "{} {} {} {}".format(r["name"], r.get("team", ""), r.get("pos", ""),
-                                      r.get("team_name", ""))
+        # index the displayed position, not the StatsAPI one, so multi-position
+        # labels and the SP/RP split are searchable too
+        shown_pos = r.get("pos_display") or r.get("pos") or ""
+        # Index the StatsAPI position as well as the displayed one. FanGraphs
+        # calls every outfielder OF, so without this "center" and "right" match
+        # nobody even though StatsAPI knows which is which.
+        pos_codes = set(t.strip() for t in shown_pos.split("/"))
+        pos_codes.update(t.strip() for t in (r.get("pos") or "").split("/"))
+        pos_terms = " ".join(POS_WORDS.get(c, "") for c in sorted(pos_codes))
+        key = norm_key(r["name"])
+        extra = aliases.get(key, [])
+        if extra:
+            seen_alias.add(key)
+        search = "{} {} {} {} {} {}".format(r["name"], r.get("team", ""), shown_pos,
+                                            r.get("team_name", ""), pos_terms,
+                                            " ".join(extra))
         team_rows.append(
             '<tr class="p" data-search="{s}" data-roles="{roles}" data-grp="{grp}">{c}</tr>'.format(
                 s=html.escape(search, quote=True), roles=r["_roles"],
@@ -923,6 +1169,12 @@ def render(rows, season, out_path, shade=True):
     <button type="button" data-grp="NLE">NL East</button>
     <button type="button" data-grp="NLC">NL Central</button>
     <button type="button" data-grp="NLW">NL West</button>
+  </div>
+  <div class="chips" id="roles" role="group" aria-label="Pitcher role" hidden>
+    <span class="lbl">Role</span>
+    <button type="button" data-prole="" aria-pressed="true">All pitchers</button>
+    <button type="button" data-prole="SP">Starters</button>
+    <button type="button" data-prole="RP">Relievers</button>
   </div>
   <div class="controls">
     <input id="q" type="search" placeholder="Search a name, team, or position" autocomplete="off" spellcheck="false" aria-label="Search players">
@@ -1004,6 +1256,13 @@ def render(rows, season, out_path, shade=True):
            freshnote=('<p style="color:var(--amber)">{}</p>'.format(fresh_note)
                       if fresh_days else ('<p>{}</p>'.format(fresh_note) if fresh_note else '')),
            toggles=toggles, venmo=VENMO, qr=qr_html)
+
+    missed = sorted(set(aliases) - seen_alias)
+    if missed:
+        print("  WARN {} alias name(s) matched nobody: {}".format(
+            len(missed), ", ".join(missed)))
+    elif aliases:
+        print("  {} search aliases applied".format(sum(len(v) for v in aliases.values())))
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:

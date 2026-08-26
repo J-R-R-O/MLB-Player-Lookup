@@ -374,6 +374,18 @@ def outliers(rows, k=8):
 
     print("\n" + "-" * 60)
     print("Extremes -- worth a glance, not necessarily wrong")
+
+    # The gate separating mop-up duty from real two-way usage is a guess about
+    # this distribution. Print it so it can be set from the data.
+    np = [(float(r["IP"]), r) for r in rows
+          if (r.get("pos") or "") not in ("P", "TWP") and num(r.get("IP"))]
+    np.sort(key=lambda x: -x[0])
+    if np:
+        print("\n  most innings by a non-pitcher (only StatsAPI P and TWP get a "
+              "pitching role)")
+        for ip, r in np[:8]:
+            print("    {:<26} {:<4} {:>6} IP  {:>4} G  pos {}".format(
+                r["name"][:25], r["team"], ip, r.get("G", ""), r.get("pos", "")))
     top("delta_abs" if any(r.get("delta_abs") for r in rows) else "fWAR",
         "largest |fWAR - bWAR|", fmt="{:+.1f}")
     top("fWAR", "highest fWAR")

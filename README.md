@@ -76,6 +76,77 @@ plate appearances or innings rather than a single primary position.
 The chosen view persists in localStorage. Presets are defined in `VIEWS` near the
 top of `render.py` if you want to change which columns each one shows.
 
+### Pitcher roles
+
+Inside the Pitchers view, a second chip row splits **Starters / Relievers**,
+each with its own column preset — innings per appearance for starters, strand
+rate for relievers. The Pos column shows `SP`, `RP` or `SP/RP` in place of a
+bare `P`.
+
+Classification uses two signals because neither works alone. Innings per
+appearance gives the shape of the usage; the start share gives whether starting
+is part of the job at all. On its own, IP/appearance calls a multi-inning
+reliever a swingman, and start share calls an opener a starter.
+
+    start share >= 0.8 and >= 3.5 IP per appearance -> SP
+    start share <= 0.05                             -> RP
+    otherwise                                       -> SP/RP
+
+`SP/RP` is not a third role, it is overlap: those pitchers carry both tags and
+appear under Starters and under Relievers. For shading they fall in with
+starters, since a row has to sit in one distribution.
+
+Roles are only assigned to StatsAPI positions `P` and `TWP` — the latter being
+its two-way designation, which Ohtani carries. That is a cleaner signal than an
+innings threshold: catchers finishing blowouts reach 8 IP in a season, which no
+sensible cutoff separates from a part-time two-way player. Two-way players keep
+their bat position and gain one pitching role (`DH/SP`).
+
+## Search
+
+Matches name, team abbreviation, team name, and position — including spoken
+position names, so `catcher`, `catch` and `cat` all find catchers. Searching the
+bare code does not work for the one-letter positions: `c` matches half the
+league's surnames and every Chicago and Cincinnati player. Vocabulary lives in
+`POS_WORDS` in `render.py`.
+
+Multi-position players match on every position they carry, so a `C/1B` appears
+under both catcher and first base. Groups merge: `inf` finds 1B, 2B, 3B and SS;
+`outfield` finds LF, CF, RF and OF. Both the displayed position and the StatsAPI
+one are indexed, because FanGraphs calls every outfielder `OF` while StatsAPI
+knows which corner — without the second source, `center` would match nobody.
+
+`search_aliases.csv` adds hand-written terms for things the data cannot know —
+that the Rogers brothers are twins, that Tyler throws submarine. Columns are
+`term,player,note`, one row per pair, so a term can point at several players and
+a player can collect several terms. A name matching nobody prints a warning at
+render time rather than failing quietly.
+
+### Aces
+
+Starters showing `ACE` in the Pos column cleared either two of four tests, or the
+outright one:
+
+- best starter on their club by avgWAR, fWAR or bWAR
+- top 15% of starters in innings
+- top 15% of starters in ERA
+- top 15% of starters in xFIP
+- **outright:** top 15 among starters in avgWAR
+
+Only pure `SP` are eligible and only they form the comparison pool — a swingman
+is not an ace, and leaving swingmen in the pool would drag the innings
+distribution down and make that test too easy to clear. Stints are aggregated, so
+a starter traded in July is judged on his season rather than two half seasons.
+
+Note that best-on-team and top-15%-innings both contain no quality requirement,
+so a durable innings-eater on a weak staff clears the bar on those two alone.
+That matches the colloquial "staff leader" sense of the word. To make it mean
+quality instead, raise `ACE_CRITERIA_NEEDED` to 3 or require a rate criterion —
+the constants sit at the top of `render.py`.
+
+Aces keep the `SP` filter tag, so the Starters chip still includes them, and
+searching `starter` or `rotation` still finds them.
+
 ## Column toggles
 
 The **Columns** button opens a checkbox panel. Choices persist in localStorage.
