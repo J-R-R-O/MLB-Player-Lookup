@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""
+render.py -- turn data/mlb_<season>.csv into a single self-contained index.html.
+
+No frameworks, no webfonts, no external requests.
+
+  python3 render.py
+  python3 render.py --season 2025 --out public/index.html
+  python3 render.py --no-shade        # plain table, no distribution colouring
+"""
+
+import argparse
+import csv
+import datetime
+import html
+import os
+
+BREF_URL = "https://www.baseball-reference.com/players/{initial}/{id}.shtml"
+FG_URL = "https://www.fangraphs.com/statss.aspx?playerid={id}"
+SAVANT_URL = "https://baseballsavant.mlb.com/savant-player/{id}"
+
+# Tail cuts for shading. Percentiles rather than standard deviations: WAR, IP and
+# PA are all right skewed with a heavy pile near zero, so "2 sd from the mean"
+# lands somewhere different on each column and flags almost nothing on some.
+# Percentiles say the same thing everywhere -- this is the top/bottom n%.
+CUT_OUTER, CUT_INNER = 3.0, 12.0
+
+# Distributions are computed within a bucket, never across. A reliever's 65 games
+# and a starter's 31 are not the same fact.
+BUCKETS = ("bat", "sp", "rp")
+
+# columns compared by absolute value rather than signed value
+ABS_COLS = {"delta"}
+
+DIVISIONS = {
+    "ALE": ["BAL", "BOS", "NYY", "TBR", "TOR"],
+    "ALC": ["CHW", "CLE", "DET", "KCR", "MIN"],
+    "ALW": ["HOU", "LAA", "ATH", "OAK", "SEA", "TEX"],
+    "NLE": ["ATL", "MIA", "NYM", "PHI", "WSN"],
+    "NLC": ["CHC", "CIN", "MIL", "PIT", "STL"],
+    "NLW": ["ARI", "COL", "LAD", "SDP", "SFG"],
+}
+TEAM_DIV = {t: d for d, ts in DIVISIONS.items() for t in ts}
+
+
+def read_overrides(path="positions.csv"):
+    """
+    Manual position corrections, keyed by MLBAM id or by name.
+
+    Playing time cannot express what a player is. Casey Schmitt is a plus third
+    baseman who has barely played third because Chapman is there; the innings say
+    LF and 1B. FanGraphs' label has the opposite failure, crediting positions from
+    long-past appearances -- which is how Alvarez becomes DH/OF. Neither is
+    fixable by a better threshold, so this file wins over both.
+    """
+    out = {}
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                key = (row.get("player") or "").strip()
+                pos = (row.get("position") or "").strip()
+                if key and pos and not key.startswith("#"):
+                    out[key.lower()] = pos
+    except OSError:
+        pass
+    return out
+
+# Shortcut views. Each is the set of sort keys visible in that mode; the view
+# also filters rows to players who actually did that thing, so a two-way player
+# appears under both.
+VIEWS = {
+    "bat": ["team", "pos", "age", "g", "pa", "fwar", "bwar", "delta", "avg",
+            "wrc", "opsp", "ops", "iso", "bbpct", "kpct", "def", "bsr", "wpa"],
+    "pit": ["team", "pos", "age", "g", "ip", "fwar", "bwar", "delta", "avg",
+            "era", "erap", "fip", "xfip", "kpctp", "bbpctp", "hr9", "lob", "wpa"],
+    "all": ["team", "pos", "age", "g", "pa", "ip", "fwar", "bwar", "delta",
+            "avg", "wrc", "opsp", "era", "erap"],
+}
+BUCKET_MIN = {"bat": ("PA", 100), "sp": ("IP", 30), "rp": ("IP", 15)}
+
+# column -> (bucket scope, direction)
+#   "hi"      higher is better
+#   "lo"      lower is better
+#   "neutral" both tails are merely notable; cool/warm tint instead of good/bad
+SHADE = {
+    "age_precise": (BUCKETS, "neutral"),
+    "G":      (BUCKETS, "hi"),
+    "PA":     (("bat",), "hi"),
+    "IP":     (("sp", "rp"), "hi"),
+    "fWAR":   (BUCKETS, "hi"),
+    "bWAR":   (BUCKETS, "hi"),
+    "avgWAR": (BUCKETS, "hi"),
+    "WAR162": (BUCKETS, "hi"),
+    # Magnitude is the question ("how much do the two systems disagree"), so the
+    # tails are folded together: shading and sorting use |delta|, the cell still
+    # shows the sign because which system is higher is worth seeing.
+    "delta":  (BUCKETS, "mag"),
+    "wRC_plus": (("bat",), "hi"),
+    "OPS_plus": (("bat",), "hi"),
+    "OPS":      (("bat",), "hi"),
+    "OAA":      (("bat",), "hi"),
+    "wOBA":     (("bat",), "hi"),
+    "xwOBA":    (("bat",), "hi"),
+    "BABIP":    (("bat",), "neutral"),
+    "WPA_pos":  (BUCKETS, "hi"),
+    "Def":      (("bat",), "hi"),
+    "BsR":      (("bat",), "hi"),
+    "ISO":      (("bat",), "hi"),
+    "HR":       (("bat",), "hi"),
+    "HR9":      (("sp", "rp"), "lo"),
+    "LOB_pct":  (("sp", "rp"), "hi"),
+    # a strikeout means opposite things depending on which end of it you are on,
+    # so direction is per bucket rather than per column
+    "K_pct":    (("bat",), "lo"),
+    "BB_pct":   (("bat",), "hi"),
+    "K_pct_p":  (("sp", "rp"), "hi"),
+    "BB_pct_p": (("sp", "rp"), "lo"),
+    "ERA_plus": (("sp", "rp"), "hi"),
+    "ERA":      (("sp", "rp"), "lo"),
+    "FIP":      (("sp", "rp"), "lo"),
+    "xFIP":     (("sp", "rp"), "lo"),
+    "WPA":      (BUCKETS, "hi"),
+}
+
+# Every possible column in display order.
+# key, label, css class, sort key, decimals, always shown
+# key, label, css class, sort key, decimals, keep-if-empty, on-by-default
+SPEC = [
+    ("name",        "Player",  "name",      "name",  None, True,  True),
+    ("team",        "Tm",      "tm",        "team",  None, True,  True),
+    ("pos_display", "Pos",     "pos",       "pos",   None, True,  True),
+    ("age_precise", "Age",     "n",         "age",   None, True,  True),
+    ("G",           "G",       "n hide-sm", "g",     0,    True,  True),
+    ("PA",          "PA",      "n hide-sm", "pa",    0,    True,  True),
+    ("IP",          "IP",      "n hide-sm", "ip",    1,    True,  True),
+    ("fWAR",        "fWAR",    "n",         "fwar",  1,    True,  True),
+    ("bWAR",        "bWAR",    "n",         "bwar",  1,    True,  True),
+    ("delta",       "&Delta;", "n",         "delta", 1,    True,  True),
+    ("avgWAR",      "avgWAR",  "n",         "avg",   1,    False, True),
+    ("WAR162",      "/162",    "n",         "w162",  1,    False, False),
+    ("wRC_plus",    "wRC+",    "n",         "wrc",   0,    True,  True),
+    ("OPS_plus",    "OPS+",    "n",         "opsp",  0,    True,  True),
+    ("OPS",         "OPS",     "n hide-sm", "ops",   3,    False, True),
+    ("ISO",         "ISO",     "n hide-sm", "iso",   3,    False, False),
+    ("wOBA",        "wOBA",    "n hide-sm", "woba",  3,    False, False),
+    ("xwOBA",       "xwOBA",   "n hide-sm", "xwoba", 3,    False, False),
+    ("BABIP",       "BABIP",   "n hide-sm", "babip", 3,    False, False),
+    ("BB_pct",      "BB%",     "n hide-sm", "bbpct", 1,    False, False),
+    ("K_pct",       "K%",      "n hide-sm", "kpct",  1,    False, False),
+    ("K_pct_p",     "K%&#8202;p", "n hide-sm", "kpctp", 1,  False, False),
+    ("BB_pct_p",    "BB%&#8202;p","n hide-sm", "bbpctp",1,  False, False),
+    ("Def",         "Def",     "n hide-sm", "def",   1,    False, False),
+    ("BsR",         "BsR",     "n hide-sm", "bsr",   1,    False, False),
+    ("HR",          "HR",      "n hide-sm", "hr",    0,    False, False),
+    ("ERA",         "ERA",     "n hide-sm", "era",   2,    False, True),
+    ("ERA_plus",    "ERA+",    "n hide-sm", "erap",  0,    True,  True),
+    ("FIP",         "FIP",     "n hide-sm", "fip",   2,    False, True),
+    ("xFIP",        "xFIP",    "n hide-sm", "xfip",  2,    False, True),
+    ("HR9",         "HR/9",    "n hide-sm", "hr9",   2,    False, False),
+    ("LOB_pct",     "LOB%",    "n hide-sm", "lob",   1,    False, False),
+    ("WPA",         "WPA",     "n hide-sm", "wpa",   2,    False, True),
+    ("WPA_pos",     "+WPA",    "n hide-sm", "wpap",  2,    False, False),
+    ("OAA",         "OAA",     "n hide-sm", "oaa",   0,    False, False),
+]
+
+CSS = """
+:root {
+  --paper:#f6f7f6; --panel:#ffffff; --ink:#16191c; --muted:#6d777d;
+  --rule:#dfe3e1; --rule-strong:#c3cbc7;
+  --teal:#0f5f5c; --teal-soft:#e6efee; --amber:#8a6000; --amber-soft:#faf3e2;
+  --g2:#c2e5c9; --g1:#e4f3e6; --r2:#f5cbc4; --r1:#fbe7e2;
+  --cool:#d6e7f3; --cool1:#ecf4f9; --warm:#f0e2cd; --warm1:#f8f2e8;
+  --pos:#1c6b3f; --neg:#9c2f24;
+}
+* { box-sizing:border-box; }
+html { -webkit-text-size-adjust:100%; scroll-behavior:smooth; }
+body { margin:0; background:var(--paper); color:var(--ink);
+  font:15px/1.45 ui-sans-serif,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+.num, td.n, th.n, td.tm {
+  font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1; }
+
+header { position:sticky; top:0; z-index:30; background:var(--panel);
+  border-bottom:1px solid var(--rule-strong); }
+.bar { max-width:1320px; margin:0 auto; padding:14px 18px 12px; }
+.titlerow { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+h1 { margin:0; font-size:19px; font-weight:650; letter-spacing:-.015em; }
+h1 .season { color:var(--teal); font-weight:700; }
+.about { font-size:12.5px; color:var(--teal); text-decoration:none;
+  border-bottom:1px solid var(--teal); padding-bottom:1px; }
+.about:hover { background:var(--teal-soft); }
+.credit { margin-left:auto; text-align:right; font-size:11.5px; line-height:1.35;
+  color:var(--muted); white-space:nowrap; }
+.credit strong { display:block; font-weight:600; color:var(--ink); letter-spacing:-.005em; }
+.credit a { color:var(--teal); text-decoration:none;
+  border-bottom:1px solid var(--teal-soft); }
+.credit a:hover { border-bottom-color:var(--teal); }
+@media (max-width:820px) {
+  .credit { margin-left:0; text-align:left; white-space:normal; flex-basis:100%; }
+}
+.sub { margin:3px 0 0; font-size:12.5px; color:var(--muted); }
+.controls { display:flex; gap:10px; align-items:center; margin-top:11px; flex-wrap:wrap; }
+#q { flex:1 1 240px; min-width:0; padding:8px 11px; font-size:15px;
+  border:1px solid var(--rule-strong); border-radius:6px; background:var(--paper); color:var(--ink); }
+#q:focus { outline:2px solid var(--teal); outline-offset:1px; border-color:var(--teal); }
+.count { font-size:12.5px; color:var(--muted); white-space:nowrap; }
+.views { display:flex; gap:0; margin-top:11px; border:1px solid var(--rule-strong);
+  border-radius:8px; overflow:hidden; }
+.views button { flex:1; font:inherit; font-size:14px; font-weight:550; padding:11px 8px;
+  cursor:pointer; background:var(--panel); color:var(--muted); border:none;
+  border-right:1px solid var(--rule-strong); }
+.views button:last-child { border-right:none; }
+.views button:hover { background:var(--teal-soft); color:var(--teal); }
+.views button[aria-pressed="true"] { background:var(--teal); color:#fff; }
+.views button:focus-visible { outline:2px solid var(--teal); outline-offset:-3px; }
+.chips { display:flex; gap:5px; flex-wrap:wrap; margin-top:8px; align-items:center; }
+.chips button { font:inherit; font-size:12px; padding:4px 10px; cursor:pointer;
+  background:var(--panel); color:var(--muted); border:1px solid var(--rule-strong);
+  border-radius:20px; }
+.chips button:hover { border-color:var(--teal); color:var(--teal); }
+.chips button[aria-pressed="true"] { background:var(--teal); border-color:var(--teal); color:#fff; }
+.chips button:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+.chips .div { opacity:.55; margin:0 2px; }
+.colbtn { font:inherit; font-size:12.5px; padding:7px 11px; cursor:pointer; color:var(--teal);
+  background:var(--teal-soft); border:1px solid var(--teal); border-radius:6px; white-space:nowrap; }
+.colbtn:hover { background:var(--teal); color:#fff; }
+.colbtn:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+#cols[hidden] { display:none; }
+#cols { margin-top:10px; padding:11px 13px; background:var(--paper);
+  border:1px solid var(--rule-strong); border-radius:7px;
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(112px,1fr)); gap:5px 14px; }
+#cols label { display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer;
+  color:var(--ink); }
+#cols input { accent-color:var(--teal); margin:0; }
+#cols .act { grid-column:1/-1; display:flex; gap:14px; padding-top:7px; margin-top:3px;
+  border-top:1px solid var(--rule); }
+#cols .act button { font:inherit; font-size:12px; background:none; border:none; padding:0;
+  color:var(--teal); cursor:pointer; text-decoration:underline; }
+.hint { font-size:12px; color:var(--muted); }
+kbd { font:11px/1 ui-monospace,monospace; border:1px solid var(--rule-strong);
+  border-bottom-width:2px; border-radius:3px; padding:2px 4px; background:var(--paper); }
+
+main { max-width:1320px; margin:0 auto; padding:0 18px 60px; }
+table { width:100%; border-collapse:collapse; }
+thead th { position:sticky; top:var(--head-h,96px); z-index:20; background:var(--paper);
+  font-size:11px; font-weight:650; text-transform:uppercase; letter-spacing:.05em;
+  color:var(--muted); text-align:left; padding:9px 7px 7px;
+  border-bottom:1px solid var(--rule-strong); cursor:pointer; user-select:none; white-space:nowrap; }
+thead th.n { text-align:right; }
+thead th[aria-sort="ascending"]::after { content:" \\2191"; color:var(--teal); }
+thead th[aria-sort="descending"]::after { content:" \\2193"; color:var(--teal); }
+thead th:focus-visible { outline:2px solid var(--teal); outline-offset:-2px; }
+
+tr.team th { position:sticky; top:calc(var(--head-h,96px) + 30px); z-index:10;
+  background:var(--teal-soft); color:var(--teal); font-size:12px; font-weight:700;
+  letter-spacing:.04em; text-transform:uppercase; text-align:left; padding:6px 8px;
+  border-top:1px solid var(--rule-strong); border-bottom:1px solid var(--rule); }
+tr.team th .tally { float:right; font-weight:500; opacity:.72; letter-spacing:0; }
+
+tbody td { padding:5px 7px; border-bottom:1px solid var(--rule); white-space:nowrap; }
+tbody td.n { text-align:right; }
+tbody td.tm { font-size:12.5px; color:var(--muted); letter-spacing:.02em; }
+tbody tr.p:hover td { background:rgba(15,95,92,.07); }
+td.name a { color:var(--ink); text-decoration:none; border-bottom:1px solid var(--rule-strong); }
+td.name a:hover { border-bottom-color:var(--teal); color:var(--teal); }
+td.name .multi { font-size:10.5px; color:var(--muted); margin-left:5px; letter-spacing:.03em; }
+td.pos { color:var(--muted); font-size:12.5px; }
+td.n a { color:inherit; text-decoration:none; border-bottom:1px dotted var(--rule-strong); }
+td.n a:hover { border-bottom-style:solid; border-bottom-color:var(--teal); }
+
+td.todo { background:var(--amber-soft); }
+td.todo a { color:var(--amber); border-bottom:1px dotted var(--amber); }
+td.delta.up { color:var(--pos); } td.delta.down { color:var(--neg); }
+td.delta.flat { color:var(--rule-strong); }
+
+/* distribution shading -- only the tails are tinted, the middle stays clean */
+td.s-hi2 { background:var(--g2); } td.s-hi1 { background:var(--g1); }
+td.s-lo2 { background:var(--r2); } td.s-lo1 { background:var(--r1); }
+td.s-n2  { background:var(--cool); } td.s-n1 { background:var(--cool1); }
+td.s-p2  { background:var(--warm); } td.s-p1 { background:var(--warm1); }
+
+footer { border-top:1px solid var(--rule-strong); background:var(--panel); padding:26px 18px 44px; }
+.foot { max-width:1320px; margin:0 auto; font-size:13.5px; color:var(--muted); }
+.foot h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--ink); margin:0 0 8px; }
+.foot h2 + p, .foot .key + p { margin-top:0; }
+.foot h2:not(:first-child) { margin-top:22px; }
+.foot p { margin:0 0 12px; max-width:66ch; line-height:1.55; }
+.foot a { color:var(--teal); }
+.foot .links { display:flex; gap:16px; flex-wrap:wrap; margin:0 0 18px; padding:0; list-style:none; }
+.key { display:flex; gap:5px; align-items:center; flex-wrap:wrap; margin:0 0 12px; font-size:12.5px; }
+.key .sw { display:inline-block; width:24px; height:14px; border:1px solid var(--rule-strong); }
+.key .sep { margin:0 7px; opacity:.5; }
+.tip { display:flex; gap:20px; align-items:flex-start; flex-wrap:wrap; margin-bottom:6px; }
+.tip img { width:112px; height:112px; border:1px solid var(--rule-strong); border-radius:8px;
+  background:#fff; padding:5px; flex:none; }
+.tip p { margin-bottom:9px; }
+.reveal { font:inherit; font-size:13.5px; padding:6px 12px; cursor:pointer;
+  color:var(--teal); background:var(--teal-soft); border:1px solid var(--teal); border-radius:5px; }
+.reveal:hover { background:var(--teal); color:#fff; }
+.reveal:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+a.revealed { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13.5px;
+  color:var(--teal); background:var(--teal-soft); padding:6px 12px; border-radius:5px;
+  text-decoration:none; border:1px solid var(--teal); }
+
+@media (max-width:820px) {
+  .hide-sm { display:none; }
+  /* The table scrolls sideways inside main rather than scrolling the whole
+     page. Scrolling the page instead drags the table out from under the
+     masthead, which is sticky-top and so never moves horizontally.
+     Cost of this choice: overflow-x forces overflow-y to compute to auto, so
+     the column headers can no longer be sticky on mobile. Keeping the player
+     name pinned matters more than keeping the headers pinned -- you can infer
+     a column, you cannot infer whose row you are reading. */
+  main { padding:0 0 40px; max-width:none; overflow-x:auto; }
+  table { width:max-content; min-width:100%; }
+  thead th, tr.team th { position:static; }
+  /* the name header still pins horizontally so it stays over its column, but
+     top:auto stops it inheriting the vertical offset and floating mid-table */
+  thead th.name { position:sticky; left:0; top:auto; z-index:6; background:var(--paper); }
+  tr.team th { background:var(--teal-soft); }
+  .bar { padding:9px 11px 9px; }
+  h1 { font-size:16px; }
+  .sub { display:none; }
+  .credit { font-size:10.5px; margin-top:2px; }
+  .credit strong { display:inline; }
+  .about { font-size:11.5px; }
+  .views { margin-top:8px; }
+  .views button { font-size:12.5px; padding:9px 4px; }
+  .controls { margin-top:7px; gap:7px; }
+  #q { padding:7px 9px; font-size:16px; }   /* 16px stops iOS zooming on focus */
+  .colbtn { padding:6px 9px; font-size:12px; }
+  body { font-size:13.5px; }
+  tbody td, thead th { padding:4px 6px; }
+
+  /* Scrolling right must not take the name with it. Without this you end up
+     staring at a row of numbers with no idea whose they are. */
+  td.name, th.name {
+    position:sticky; left:0; z-index:5;
+    background:var(--paper);
+    box-shadow:1px 0 0 var(--rule-strong);
+    max-width:132px; overflow:hidden; text-overflow:ellipsis;
+  }
+  thead th.name { z-index:22; }
+  tbody tr.p:hover td.name { background:#eef1f0; }
+  td.name .multi { display:none; }
+  tr.team th { padding-left:11px; }
+}
+@media (max-width:820px) and (prefers-reduced-motion:no-preference) {
+  main { -webkit-overflow-scrolling:touch; }
+}
+@media (prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } * { transition:none !important; } }
+"""
+
+JS = """
+const COLIDX = __IDX__;
+const ABSCOLS = __ABS__;
+const rows = Array.from(document.querySelectorAll('tbody tr.p'));
+const teamRows = Array.from(document.querySelectorAll('tbody tr.team'));
+const q = document.getElementById('q');
+const count = document.getElementById('count');
+const TOTAL = rows.length;
+
+function norm(s){ return s.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').toLowerCase(); }
+rows.forEach(r => r.dataset.hay = norm(r.dataset.search));
+
+let roleFilter = null, grpFilter = '';
+function filter(){
+  const term = norm(q.value.trim());
+  let shown = 0;
+  rows.forEach(r => {
+    const hit = (!term || r.dataset.hay.includes(term)) &&
+                (!roleFilter || r.dataset.roles.includes(roleFilter)) &&
+                (!grpFilter || r.dataset.grp.split(' ').includes(grpFilter));
+    r.hidden = !hit; if (hit) shown++; });
+  teamRows.forEach(tr => {
+    let n = 0, el = tr.nextElementSibling;
+    while (el && !el.classList.contains('team')) {
+      if (el.classList.contains('p') && !el.hidden) n++;
+      el = el.nextElementSibling;
+    }
+    tr.hidden = n === 0;
+  });
+  count.textContent = (term || roleFilter || grpFilter)
+    ? shown + ' of ' + TOTAL : TOTAL + ' players';
+}
+q.addEventListener('input', filter);
+document.addEventListener('keydown', e => {
+  if (e.key === '/' && document.activeElement !== q) { e.preventDefault(); q.focus(); q.select(); }
+  if (e.key === 'Escape' && document.activeElement === q) { q.value=''; filter(); q.blur(); }
+});
+
+const tbody = document.querySelector('tbody');
+const grouped = Array.from(tbody.children);
+let sortCol = null, sortDir = 0;
+document.querySelectorAll('thead th[data-key]').forEach(th => {
+  th.tabIndex = 0;
+  const go = () => {
+    const key = th.dataset.key;
+    if (sortCol === key) { sortDir = sortDir === -1 ? 1 : (sortDir === 1 ? 0 : -1); }
+    else { sortCol = key; sortDir = th.dataset.type === 'text' ? 1 : -1; }
+    document.querySelectorAll('thead th').forEach(o => o.removeAttribute('aria-sort'));
+    if (sortDir === 0){ sortCol = null; tbody.replaceChildren(...grouped); filter(); return; }
+    th.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
+    const numeric = th.dataset.type !== 'text';
+    const ci = COLIDX[key];
+    const useAbs = ABSCOLS.includes(key);
+    const val = r => {
+      const t = r.children[ci].textContent.trim();
+      if (!numeric) return t;
+      if (t === '') return null;
+      const n = parseFloat(t);              // handles ".929", "+2.4", "27.05"
+      if (isNaN(n)) return null;            // placeholder cells sink
+      return useAbs ? Math.abs(n) : n;
+    };
+    const sorted = rows.slice().sort((a,b) => {
+      const x = val(a), y = val(b);
+      if (numeric){
+        if (x === null && y === null) return 0;
+        if (x === null) return 1;
+        if (y === null) return -1;
+        return (x - y) * sortDir;
+      }
+      return x.localeCompare(y) * sortDir;
+    });
+    teamRows.forEach(t => t.hidden = true);
+    tbody.replaceChildren(...sorted);
+  };
+  th.addEventListener('click', go);
+  th.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); go(); }});
+});
+
+const contactBtn = document.getElementById('reveal');
+if (contactBtn) {
+  contactBtn.addEventListener('click', () => {
+    const a = document.createElement('a');
+    const addr = String.fromCharCode.apply(null, __CONTACT__);
+    a.href = 'ma' + 'ilto:' + addr;
+    a.textContent = addr;
+    a.className = 'revealed';
+    contactBtn.replaceWith(a); a.focus();
+  });
+}
+
+const head = document.querySelector('header');
+const setH = () => document.documentElement.style.setProperty('--head-h', head.offsetHeight + 'px');
+setH();
+
+// ---- column visibility -------------------------------------------------
+// One stylesheet rule per hidden column beats touching 1,400 rows of cells.
+const DEFAULT_OFF = __OFF__;
+const styleEl = document.createElement('style');
+document.head.appendChild(styleEl);
+const panel = document.getElementById('cols');
+const colBtn = document.getElementById('colbtn');
+const boxes = Array.from(panel.querySelectorAll('input[data-col]'));
+
+function applyCols(){
+  const hidden = boxes.filter(b => !b.checked).map(b => '.c-' + b.dataset.col);
+  styleEl.textContent = hidden.length ? hidden.join(',') + '{display:none}' : '';
+  try { localStorage.setItem('mlbcols', JSON.stringify(
+    boxes.filter(b => !b.checked).map(b => b.dataset.col))); } catch(e){}
+  setH();
+}
+function setBoxes(list){ boxes.forEach(b => b.checked = !list.includes(b.dataset.col)); }
+
+let start = DEFAULT_OFF;
+try { const saved = JSON.parse(localStorage.getItem('mlbcols')); if (Array.isArray(saved)) start = saved; } catch(e){}
+setBoxes(start);
+
+boxes.forEach(b => b.addEventListener('change', applyCols));
+panel.querySelectorAll('button[data-all]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const m = btn.dataset.all;
+    if (m === '1') boxes.forEach(b => b.checked = true);
+    else if (m === '0') setBoxes(boxes.map(b => b.dataset.col).filter(c =>
+      !['team','pos','age','fwar','bwar','delta'].includes(c)));
+    else setBoxes(DEFAULT_OFF);
+    applyCols();
+  });
+});
+const grpBtns = Array.from(document.querySelectorAll('.chips button'));
+grpBtns.forEach(b => b.addEventListener('click', () => {
+  grpFilter = b.dataset.grp;
+  grpBtns.forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+  try { localStorage.setItem('mlbgrp', grpFilter); } catch(e){}
+  filter();
+}));
+try {
+  const g = localStorage.getItem('mlbgrp');
+  if (g) { const hit = grpBtns.find(b => b.dataset.grp === g); if (hit) hit.click(); }
+} catch(e){}
+
+const VIEWS = __VIEWS__;
+const viewBtns = Array.from(document.querySelectorAll('.views button'));
+function setView(v){
+  roleFilter = (v === 'all') ? null : v;
+  const want = VIEWS[v];
+  boxes.forEach(b => b.checked = want.includes(b.dataset.col));
+  viewBtns.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
+  try { localStorage.setItem('mlbview', v); } catch(e){}
+  applyCols();
+  filter();
+}
+viewBtns.forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+
+colBtn.addEventListener('click', () => {
+  const open = panel.hidden;
+  panel.hidden = !open;
+  colBtn.setAttribute('aria-expanded', String(open));
+  setH();
+});
+
+window.addEventListener('resize', setH);
+let startView = null;
+try { startView = localStorage.getItem('mlbview'); } catch(e){}
+if (startView && VIEWS[startView]) setView(startView);
+else { applyCols(); filter(); }
+"""
+
+
+# ------------------------------------------------------------------ helpers
+
+VENMO = "https://venmo.com/u/JRROh"
+
+
+def freshness(path="sources.json"):
+    """
+    How far the FanGraphs export lags the B-Ref pull.
+
+    They are captured at different moments by design -- B-Ref is fetched live,
+    the FanGraphs export is whenever it was last copied by hand. A one-day gap
+    means a starter's fWAR is missing a start his bWAR already counts, which
+    shows up in the delta column as a difference that is about timing rather
+    than about methodology. Worth stating on the page.
+    """
+    import json as _j
+    try:
+        with open(path, encoding="utf-8") as fh:
+            meta = _j.load(fh)
+    except (OSError, ValueError):
+        return "", 0
+    bref = meta.get("bref")
+    fg = sorted((meta.get("fangraphs") or {}).values())
+    if not bref or not fg:
+        return "", 0
+    try:
+        b = datetime.datetime.fromisoformat(bref)
+        f = datetime.datetime.fromisoformat(fg[0])
+    except ValueError:
+        return "", 0
+    days = (b.date() - f.date()).days
+    if days <= 0:
+        return "Both sources pulled {}.".format(b.strftime("%b %-d"), ), 0
+    return ("Baseball Reference figures are current to {}; FanGraphs figures "
+            "(fWAR, wRC+, ERA, FIP and the rest) are from an export taken {}, "
+            "so they are {} day{} behind. Expect the delta column to carry a "
+            "little of that timing gap for anyone who has played since."
+            ).format(b.strftime("%b %-d"), f.strftime("%b %-d"),
+                     days, "" if days == 1 else "s"), days
+
+
+def read_qr(path="venmo_qr.png"):
+    """Inline the Venmo QR if the file is there, so the page stays one file."""
+    try:
+        import base64
+        with open(path, "rb") as fh:
+            return "data:image/png;base64," + base64.b64encode(fh.read()).decode()
+    except OSError:
+        return ""
+
+
+def read_contact(path="contact.txt"):
+    """Contact address lives in a gitignored file so it never enters the repo."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            addr = fh.read().strip()
+    except OSError:
+        return "[]", False
+    if not addr or "@" not in addr:
+        return "[]", False
+    return "[" + ",".join(str(ord(c)) for c in addr) + "]", True
+
+
+def fnum(v):
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt(v, dec=None):
+    if v is None or v == "":
+        return ""
+    if dec is None:
+        return html.escape(str(v))
+    f = fnum(v)
+    if f is None:
+        return html.escape(str(v))
+    out = "{:.{d}f}".format(f, d=dec)
+    # baseball convention: rate stats bounded by 1 lose the leading zero
+    if dec == 3 and out.startswith(("0.", "-0.")):
+        out = out.replace("0.", ".", 1)
+    return out
+
+
+def pctile(sorted_vals, p):
+    """Linear-interpolated percentile; sorted_vals ascending."""
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * (p / 100.0)
+    lo = int(k)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
+
+
+def bucket_of(row):
+    """bat / sp / rp. Starters split from relievers at 10 starts."""
+    if (row.get("pos") or "") != "P":
+        return "bat"
+    return "sp" if (fnum(row.get("GS")) or 0) >= 10 else "rp"
+
+
+def qualifies(row, bucket):
+    col, minimum = BUCKET_MIN[bucket]
+    return (fnum(row.get(col)) or 0) >= minimum
+
+
+def build_cuts(rows):
+    """
+    Percentile cutoffs per (column, bucket).
+
+    Distributions are built only from players clearing a playing-time bar, so a
+    September callup with four plate appearances does not drag the reference
+    points around. Shading is then applied to everyone, including him.
+    """
+    cuts = {}
+    for key, (scopes, _direction) in SHADE.items():
+        for b in scopes:
+            vals = []
+            for r in rows:
+                if bucket_of(r) != b or not qualifies(r, b):
+                    continue
+                v = fnum(r.get(key))
+                if v is not None:
+                    vals.append(abs(v) if key in ABS_COLS else v)
+            if len(vals) < 25:          # too thin to say anything about tails
+                continue
+            vals.sort()
+            cuts[(key, b)] = (pctile(vals, CUT_OUTER), pctile(vals, CUT_INNER),
+                              pctile(vals, 100 - CUT_INNER), pctile(vals, 100 - CUT_OUTER))
+    return cuts
+
+
+def shade_class(key, row, cuts):
+    if key not in SHADE:
+        return ""
+    v = fnum(row.get(key))
+    if v is None:
+        return ""
+    if key in ABS_COLS:
+        v = abs(v)
+    c = cuts.get((key, bucket_of(row)))
+    if not c:
+        return ""
+    lo2, lo1, hi1, hi2 = c
+    direction = SHADE[key][1]
+    if isinstance(direction, dict):
+        direction = direction.get(bucket_of(row), "hi")
+    if direction == "mag":
+        return " s-p2" if v >= hi2 else (" s-p1" if v >= hi1 else "")
+    if direction == "neutral":
+        if v >= hi2:
+            return " s-p2"
+        if v >= hi1:
+            return " s-p1"
+        if v <= lo2:
+            return " s-n2"
+        if v <= lo1:
+            return " s-n1"
+        return ""
+    good_high = direction == "hi"
+    if v >= hi2:
+        return " s-hi2" if good_high else " s-lo2"
+    if v >= hi1:
+        return " s-hi1" if good_high else " s-lo1"
+    if v <= lo2:
+        return " s-lo2" if good_high else " s-hi2"
+    if v <= lo1:
+        return " s-lo1" if good_high else " s-hi1"
+    return ""
+
+
+SHADE_KEY = """
+  <div class="key"><strong style="color:var(--ink)">Shading</strong>
+    <span class="sep">&middot;</span>
+    <span class="sw" style="background:var(--g1)"></span><span class="sw" style="background:var(--g2)"></span>
+    top {inner:g}% / {outer:g}%
+    <span class="sep">&middot;</span>
+    <span class="sw" style="background:var(--r1)"></span><span class="sw" style="background:var(--r2)"></span>
+    bottom {inner:g}% / {outer:g}%
+    <span class="sep">&middot;</span>
+    <span class="sw" style="background:var(--cool)"></span> young / low
+    <span class="sw" style="background:var(--warm)"></span> old / high
+  </div>
+  <p>Cutoffs are percentiles within a player's own group. Position players,
+     starters (10+ GS) and relievers each get their own distribution, so a
+     reliever's games are never compared against a starter's. Percentiles rather
+     than standard deviations because WAR, IP and PA are all right skewed, which
+     makes a fixed sd cutoff mean something different on every column.
+     Distributions come from players clearing a playing-time bar (100 PA, 30 IP
+     for starters, 15 IP for relievers) so short samples do not move the
+     reference points &mdash; but everyone is shaded against them, short samples
+     included. Age and &Delta; use cool and warm rather than good and bad, since
+     neither tail is inherently better.</p>
+""".format(inner=CUT_INNER, outer=CUT_OUTER)
+
+
+# ------------------------------------------------------------------ render
+
+def render(rows, season, out_path, shade=True):
+    generated = datetime.datetime.now().strftime("%b %-d, %Y at %-I:%M %p")
+    codes, have_contact = read_contact()
+    fresh_note, fresh_days = freshness()
+    qr_src = read_qr()
+    qr_html = ('<a href="{v}" target="_blank" rel="noopener">'
+               '<img src="{q}" alt="Venmo QR code" width="112" height="112"></a>'
+               ).format(v=VENMO, q=qr_src) if qr_src else ""
+
+    # FanGraphs' player-page URLs carry a multi-position label (DH/OF, 2B/3B/SS)
+    # which is strictly better than the StatsAPI single primary position.
+    overrides = read_overrides()
+    n_over = 0
+    for r in rows:
+        key_id = str(r.get("mlbam_id", "")).strip().lower()
+        key_nm = (r.get("name") or "").strip().lower()
+        if key_id in overrides or key_nm in overrides:
+            r["pos_display"] = overrides.get(key_id) or overrides[key_nm]
+            n_over += 1
+        elif r.get("fg_pos"):
+            r["pos_display"] = r["fg_pos"]
+        else:
+            r["pos_display"] = r.get("pos", "")
+    if overrides:
+        print("  {} position overrides applied from positions.csv".format(n_over))
+
+    # A row is a hitter, a pitcher, or both. Ohtani is both and shows up in
+    # either view rather than being forced into one.
+    for r in rows:
+        roles = []
+        if (fnum(r.get("PA")) or 0) > 0 or r.get("wRC_plus") not in ("", None):
+            roles.append("bat")
+        if (fnum(r.get("IP")) or 0) > 0 or r.get("ERA") not in ("", None):
+            roles.append("pit")
+        r["_roles"] = " ".join(roles) or "bat"
+        # League is derived from the division rather than read from the lg
+        # column, so the two can never disagree and a blank lg cannot silently
+        # empty out the AL/NL chips.
+        div = TEAM_DIV.get(r.get("team", ""), "")
+        lg = div[:2] if div else (r.get("lg") or "")
+        r["_grp"] = "{} {}".format(lg, div).strip()
+
+    # derived so it can be sorted and shaded like any other column
+    for r in rows:
+        f, b = fnum(r.get("fWAR")), fnum(r.get("bWAR"))
+        r["delta"] = "" if (f is None or b is None) else round(f - b, 1)
+
+    # a column appears only if something is in it, so the page does not fill
+    # with empty placeholders before the FanGraphs export lands
+    cols = [c for c in SPEC if c[5] or any(r.get(c[0]) not in ("", None) for r in rows)]
+    cuts = build_cuts(rows) if shade else {}
+    ncols = len(cols)
+
+    body, current_team, team_rows = [], None, []
+
+    def flush():
+        if current_team is None:
+            return
+        n = len(team_rows)
+        body.append('<tr class="team"><th colspan="{}">{}<span class="tally">{} {}</span></th></tr>'
+                    .format(ncols, html.escape(current_team), n, "player" if n == 1 else "players"))
+        body.extend(team_rows)
+
+    for r in rows:
+        if r["team_name"] != current_team:
+            flush()
+            current_team, team_rows = r["team_name"], []
+
+        bbref_id = r.get("bbref_id", "")
+        fg_id = r.get("fangraphs_id", "")
+        cells = []
+
+        for key, _lab, cls, sk, dec, _keep, _on in cols:
+            sc = shade_class(key, r, cuts) if shade else ""
+
+            if key == "name":
+                inner = html.escape(r["name"])
+                if bbref_id:
+                    inner = '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(
+                        BREF_URL.format(initial=bbref_id[0], id=bbref_id), inner)
+                if int(fnum(r.get("n_teams")) or 1) > 1:
+                    inner += '<span class="multi">{}</span>'.format(
+                        html.escape(r.get("teams_season", "")))
+
+            elif key == "fWAR":
+                val = r.get("fWAR")
+                if val not in ("", None):
+                    inner = fmt(val, 1)
+                    if fg_id:
+                        inner = '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(
+                            FG_URL.format(id=fg_id), inner)
+                elif fg_id:
+                    cls, sc = cls + " todo", ""
+                    inner = ('<a href="{}" target="_blank" rel="noopener" '
+                             'title="Look up on FanGraphs">FG&#8599;</a>').format(
+                                 FG_URL.format(id=fg_id))
+                else:
+                    cls, sc, inner = cls + " todo", "", "&mdash;"
+
+            elif key == "bWAR":
+                inner = fmt(r.get("bWAR"), 1)
+                if bbref_id and inner:
+                    inner = '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(
+                        BREF_URL.format(initial=bbref_id[0], id=bbref_id), inner)
+
+            elif key == "OAA":
+                inner = fmt(r.get("OAA"), 0)
+                if inner and r.get("mlbam_id"):
+                    inner = '<a href="{}" target="_blank" rel="noopener">{}</a>'.format(
+                        SAVANT_URL.format(id=r["mlbam_id"]), inner)
+
+            elif key == "delta":
+                d = fnum(r.get("delta"))
+                if d is None:
+                    cls, inner = cls + " delta flat", "&middot;"
+                else:
+                    cls += " delta " + ("up" if d > 0.05 else ("down" if d < -0.05 else "flat"))
+                    inner = "{:+.1f}".format(d)
+
+            else:
+                # a pitcher's 0 PA and a hitter's blank IP are the same fact;
+                # print neither rather than a misleading zero
+                inner = "" if (key in ("PA", "IP", "GS") and (fnum(r.get(key)) or 0) == 0) \
+                    else fmt(r.get(key), dec)
+
+            cells.append('<td class="{} c-{}{}">{}</td>'.format(cls, sk, sc, inner))
+
+        search = "{} {} {} {}".format(r["name"], r.get("team", ""), r.get("pos", ""),
+                                      r.get("team_name", ""))
+        team_rows.append(
+            '<tr class="p" data-search="{s}" data-roles="{roles}" data-grp="{grp}">{c}</tr>'.format(
+                s=html.escape(search, quote=True), roles=r["_roles"],
+                grp=html.escape(r["_grp"], quote=True), c="".join(cells)))
+    flush()
+
+    head_html = "".join(
+        '<th class="{cls} c-{sk}"{k}>{lab}</th>'.format(
+            cls=cls, sk=sk, lab=lab,
+            k=(' data-key="{}" data-type="{}"'.format(sk, "text" if key == "name" else "num")
+               if sk else ""))
+        for key, lab, cls, sk, _d, _k, _o in cols)
+
+    # toggle panel; anything off by default starts hidden
+    off = [c[3] for c in cols if not c[6]]
+    toggles = "".join(
+        '<label><input type="checkbox" data-col="{sk}"{chk}> {lab}</label>'.format(
+            sk=sk, lab=lab, chk="" if sk in off else " checked")
+        for key, lab, cls, sk, _d, _k, _o in cols if sk and key != "name")
+    import json as _json
+    off_json = _json.dumps(off)
+    live = {c[3] for c in cols}
+    views_json = _json.dumps({k: [x for x in v if x in live] for k, v in VIEWS.items()})
+    idx_json = _json.dumps({c[3]: i for i, c in enumerate(cols) if c[3]})
+    abs_json = _json.dumps([c[3] for c in cols if c[0] in ABS_COLS])
+
+    contact_block = (
+        '<button id="reveal" class="reveal" type="button">Show contact address</button>'
+        '<span class="hint" style="margin-left:9px">or DM '
+        '<a href="https://twitter.com/BaseballPoli" target="_blank" rel="noopener">@BaseballPoli</a>'
+        '</span>') if have_contact else (
+        '<span style="color:var(--amber)">No contact address configured. '
+        'Put one line in contact.txt and re-run render.py.</span>')
+
+    have_fg = any(r.get("fWAR") for r in rows)
+    note = ("Updated from Baseball Reference and FanGraphs." if have_fg else
+            "bWAR, OPS+ and ERA+ are live. fWAR and wRC+ are not loaded yet.")
+
+    doc = """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{season} MLB player lookup</title>
+<style>{css}</style>
+</head><body>
+<header><div class="bar">
+  <div class="titlerow">
+    <h1><span class="season">{season}</span> MLB player lookup</h1>
+    <a class="about" href="#about">About this data &amp; sources &darr;</a>
+    <div class="credit">
+      <strong>Made by John Owens</strong>
+      for baseball nerd usage only &middot;
+      <a href="https://twitter.com/BaseballPoli" target="_blank" rel="noopener">@BaseballPoli</a>
+    </div>
+  </div>
+  <p class="sub">Everyone who has appeared in a game this season, by team. {note}</p>
+  <div class="views" role="group" aria-label="Player type">
+    <button type="button" data-view="bat" aria-pressed="false">Position players</button>
+    <button type="button" data-view="pit" aria-pressed="false">Pitchers</button>
+    <button type="button" data-view="all" aria-pressed="true">All players</button>
+  </div>
+  <div class="chips" role="group" aria-label="League and division">
+    <button type="button" data-grp="" aria-pressed="true">All</button>
+    <button type="button" data-grp="AL">AL</button>
+    <button type="button" data-grp="NL">NL</button>
+    <span class="div">|</span>
+    <button type="button" data-grp="ALE">AL East</button>
+    <button type="button" data-grp="ALC">AL Central</button>
+    <button type="button" data-grp="ALW">AL West</button>
+    <button type="button" data-grp="NLE">NL East</button>
+    <button type="button" data-grp="NLC">NL Central</button>
+    <button type="button" data-grp="NLW">NL West</button>
+  </div>
+  <div class="controls">
+    <input id="q" type="search" placeholder="Search a name, team, or position" autocomplete="off" spellcheck="false" aria-label="Search players">
+    <span class="count" id="count">&nbsp;</span>
+    <button class="colbtn" id="colbtn" type="button" aria-expanded="false" aria-controls="cols">Columns</button>
+    <span class="hint hide-sm"><kbd>/</kbd> to search &middot; click a heading to sort</span>
+  </div>
+  <div id="cols" hidden>{toggles}<div class="act">
+    <button type="button" data-all="1">Show all</button>
+    <button type="button" data-all="0">Hide all stats</button>
+    <button type="button" data-all="d">Reset</button>
+  </div></div>
+</div></header>
+<main>
+<table>
+<thead><tr>{head}</tr></thead>
+<tbody>
+{body}
+</tbody>
+</table>
+</main>
+<footer><div class="foot" id="about">
+  <h2>Reading the colours</h2>
+  {shadekey}
+  <h2>Sources</h2>
+  {freshnote}
+  <p><strong>Baseball Reference</strong> supplies bWAR, OPS+, ERA+ and team. Player
+     names and the bWAR figures link to their B-Ref pages. If you care about baseball
+     statistics at all, a <a href="https://www.baseball-reference.com/" target="_blank" rel="noopener">B-Ref
+     subscription</a> is the single best money you can spend.</p>
+  <p><strong>FanGraphs</strong> is where fWAR and wRC+ come from, and where I do most of my
+     actual work. The fWAR column links straight to each player's FanGraphs page &mdash;
+     please use it, and please
+     <a href="https://www.fangraphs.com/memberships" target="_blank" rel="noopener">become a member</a>.
+     FanGraphs is reader-funded and worth every cent.</p>
+  <p>Positions and birth dates come from the MLB Stats API. Player ID crosswalk from the
+     <a href="https://github.com/chadwickbureau/register" target="_blank" rel="noopener">Chadwick Bureau register</a>.
+     Age is years and whole months as of the data pull, months zero padded: 25.01 is
+     twenty-five years and one month, 25.11 is eleven months. That is current age, not
+     the June 30 "baseball age" B-Ref and FanGraphs display, so it can read a year
+     higher for anyone with a summer birthday.</p>
+  <p>One row per player per team, so a traded player appears under both clubs with his
+     stint line rather than his season line.</p>
+  <ul class="links">
+    <li><a href="https://blogs.fangraphs.com/" target="_blank" rel="noopener">FanGraphs &rarr;</a></li>
+    <li><a href="https://www.fangraphs.com/leaders/major-league" target="_blank" rel="noopener">FanGraphs leaderboards &rarr;</a></li>
+    <li><a href="https://www.baseball-reference.com/leagues/MLB-leaders.shtml" target="_blank" rel="noopener">B-Ref leaders &rarr;</a></li>
+  </ul>
+  <h2>Tip jar</h2>
+  <div class="tip">
+    <div>
+      <p>If this saves you some tab-switching, you can
+         <a href="{venmo}" target="_blank" rel="noopener"><strong>send a few dollars on Venmo</strong></a>.
+         Here is exactly where it goes: first to subscriptions for the analytics tools
+         this thing is built on, then to coffee while I work on silly baseball nerd
+         projects, and <strong>half of whatever comes in after that goes to FanGraphs</strong>.
+         They do the hard part.</p>
+      <p style="margin-bottom:0">No obligation whatsoever. The page is free and will stay free.</p>
+    </div>
+    {qr}
+  </div>
+
+  <h2>If you'd rather I didn't</h2>
+  <p>To FanGraphs and Baseball Reference: this is a personal lookup tool, built because
+     I got tired of opening four tabs. I respect your work too much to republish it
+     against your wishes. If you'd prefer this come down, just let me know and I will
+     take it offline as soon as I see the email. And if your email gets lost in my
+     inbox accidentally, you can also easily DM me on Twitter or use Google to find
+     my phone number.</p>
+  <p>{contact}</p>
+  <p>Built {generated}. Not affiliated with MLB, FanGraphs, or Baseball Reference.</p>
+</div></footer>
+<script>{js}</script>
+</body></html>
+""".format(season=season, css=CSS, js=JS.replace("__CONTACT__", codes).replace("__OFF__", off_json).replace("__VIEWS__", views_json)
+                       .replace("__IDX__", idx_json).replace("__ABS__", abs_json), head=head_html,
+           body="\n".join(body), generated=generated, note=note,
+           contact=contact_block, shadekey=SHADE_KEY if shade else "",
+           freshnote=('<p style="color:var(--amber)">{}</p>'.format(fresh_note)
+                      if fresh_days else ('<p>{}</p>'.format(fresh_note) if fresh_note else '')),
+           toggles=toggles, venmo=VENMO, qr=qr_html)
+
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+    return len(rows), len(cols)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--season", type=int, default=2026)
+    ap.add_argument("--csv", default=None)
+    ap.add_argument("--out", default="index.html")
+    ap.add_argument("--no-shade", action="store_true")
+    args = ap.parse_args()
+
+    src = args.csv or os.path.join("data", "mlb_{}.csv".format(args.season))
+    with open(src, encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+
+    n, c = render(rows, args.season, args.out, shade=not args.no_shade)
+    print("Wrote {} ({} rows, {} columns)".format(args.out, n, c))
+
+
+if __name__ == "__main__":
+    main()
