@@ -41,6 +41,25 @@ BY_KIND = {
 }
 
 PITCH_MARKERS = {"IP", "ERA", "FIP", "xFIP", "HR/9", "LOB%", "SIERA", "GS", "SV"}
+
+# Which fields to read out of a saved leaderboard page.
+#
+# The page embeds its whole dataset as JSON -- 475 fields per player, far more
+# than the columns a free account displays. Rather than keeping a hand-written
+# allowlist here (which silently drops any column whose internal id differs from
+# its header, as Defense and BaseRunning do), the columns are read from the
+# rendered table's data-col-id attributes. That is exactly the set the page put
+# on screen: change the columns on the leaderboard and the script follows, and
+# it never reaches past what was displayed.
+#
+# A few ids differ from the header text shown above them.
+COL_ID_ALIAS = {
+    "Defense": "Def",
+    "BaseRunning": "BsR",
+    "Position": "Pos",
+}
+# stored as fractions in the JSON, shown as percentages on the page
+JSON_PCT = {"BB%", "K%", "LOB%", "GB%", "FB%", "LD%", "HR/FB", "K-BB%"}
 BAT_MARKERS = {"PA", "wRC+", "OPS", "ISO", "Def", "BsR", "wOBA", "BABIP", "AVG", "SB"}
 
 
@@ -96,6 +115,89 @@ def rtf_plain(s):
     return s.replace("{", "").replace("}", "").strip()
 
 
+def parse_saved_page(path):
+    """
+    Read a leaderboard page saved from the browser.
+
+    The page is a Next.js app that server-renders its dataset into a
+    __NEXT_DATA__ script tag, so the numbers are already in the file -- no
+    request is made and nothing is scraped out of the rendered table. Each row
+    carries xMLBAMID, which is a direct join key: no Chadwick crosswalk and no
+    name matching, which is where every join error so far has come from.
+    """
+    raw = open(path, encoding="utf-8", errors="replace").read()
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+                  raw, re.S)
+    if not m:
+        raise SystemExit(
+            "{}: no __NEXT_DATA__ block. Save the page as Web Page, Complete "
+            "(or via the AppleScript) rather than as text.".format(path))
+    blob = json.loads(m.group(1))
+
+    table = None
+    for q in blob["props"]["pageProps"]["dehydratedState"]["queries"]:
+        data = q.get("state", {}).get("data", {})
+        if isinstance(data, dict) and isinstance(data.get("data"), list) \
+                and len(data["data"]) > 50:
+            table = data["data"]
+            break
+    if table is None:
+        raise SystemExit("{}: found no leaderboard rows.".format(path))
+
+    # Columns the page actually rendered, in order, deduped: the sticky
+    # left-hand column means each header appears twice in the markup.
+    ids, seen_id = [], set()
+    for cid in re.findall(r'<th[^>]*data-col-id="([^"]+)"', raw):
+        if cid not in seen_id:
+            seen_id.add(cid)
+            ids.append(cid)
+    if not ids:
+        raise SystemExit("{}: found no column headers.".format(path))
+
+    present, labels = [], []
+    for cid in ids:
+        if cid in ("Name", "Team"):
+            continue
+        label = COL_ID_ALIAS.get(cid, cid)
+        if cid in table[0]:
+            present.append((cid, label))
+            labels.append(label)
+    kind = export_kind(labels)
+
+    rows = []
+    for src in table:
+        pos = ""
+        mm = re.search(r"position=([A-Za-z0-9%/]+)", src.get("Name") or "")
+        if mm:
+            pos = mm.group(1).replace("%2F", "/")
+        team = re.sub(r"<[^>]+>", "", src.get("Team") or "").strip()
+
+        row = {
+            "_fgid": str(src.get("playerid") or "").strip(),
+            "_mlbam": str(src.get("xMLBAMID") or "").strip(),
+            "_name": (src.get("PlayerName") or "").strip(),
+            "_team": team,
+            "_pos": pos,
+        }
+        for cid, label in present:
+            v = src.get(cid)
+            if v is None or v == "":
+                continue
+            if label in VALIDATE:
+                row["_validate_" + label] = v
+                continue
+            if label in JSON_PCT and isinstance(v, float) and abs(v) <= 2:
+                v = round(v * 100, 1)
+            elif isinstance(v, float):
+                v = round(v, 3)
+            target = BY_KIND[label][kind] if label in BY_KIND else COLMAP.get(label)
+            if target:
+                row[target] = v
+        rows.append(row)
+
+    return ["#", "Name", "Team"] + labels, rows
+
+
 def parse_export(path):
     """
     Return (header_list, [row_dict]).
@@ -105,6 +207,9 @@ def parse_export(path):
     # TextEdit saves .rtfd when the pasted content carries an image, which the
     # FanGraphs page does. An .rtfd is a directory bundle, not a file -- the RTF
     # itself lives inside it as TXT.rtf.
+    if path.lower().endswith((".html", ".htm")):
+        return parse_saved_page(path)
+
     if os.path.isdir(path):
         inner = os.path.join(path, "TXT.rtf")
         if not os.path.exists(inner):
@@ -228,10 +333,13 @@ def _pct(v):
 
 def merge(season_rows, fg_rows, stats_present, allow_season_totals=False):
     by_fgid = defaultdict(list)
+    by_mlbam = defaultdict(list)
     by_name = defaultdict(list)
     for r in season_rows:
         if r.get("fangraphs_id"):
             by_fgid[r["fangraphs_id"]].append(r)
+        if r.get("mlbam_id"):
+            by_mlbam[str(r["mlbam_id"])].append(r)
         by_name[norm_name(r.get("name"))].append(r)
 
     matched = name_matched = unmatched = split_needed = 0
@@ -247,7 +355,9 @@ def merge(season_rows, fg_rows, stats_present, allow_season_totals=False):
         season_total = bool(MULTI_TEAM.match(fg_team))
         key = norm_name(f.get("_name", ""))
 
-        cand = by_fgid.get(f["_fgid"], [])
+        # MLBAM id first when the export carries one: both sides key on it, so
+        # there is nothing to look up and nothing to get wrong.
+        cand = by_mlbam.get(f.get("_mlbam") or "\x00", []) or by_fgid.get(f["_fgid"], [])
         via_name = False
         if not cand:
             cand = by_name.get(key, [])

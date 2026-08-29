@@ -3,15 +3,43 @@
 Every player who has appeared in a game this season, by team, with both WARs
 side by side. Python 3, stdlib only, no pip install.
 
-## Weekly refresh
+## Daily refresh
 
 ```
-python3 refresh.py                                  # B-Ref + StatsAPI + Chadwick
-python3 merge_fangraphs.py batters.rtf pitchers.rtf # FanGraphs exports
-python3 render.py                                   # -> index.html
+python3 daily.py
 ```
 
-`refresh.py --cache` reuses downloads in `.cache/` while iterating.
+That drives Safari to the two leaderboard pages, saves each one's HTML into
+`fg/`, then runs refresh, merge, validate and render in order. If validation
+fails it stops before rendering, so a bad number never reaches `index.html`.
+
+`--skip-fetch` reuses the pages already in `fg/`; `--fetch-only` just grabs them.
+
+Requires once: Safari > Settings > Advanced > "Show features for web developers",
+then Develop > "Allow JavaScript from Apple Events".
+
+To run it on a schedule, point launchd at it. Aim for early morning rather than
+2am — west coast games can end past 1am Eastern and FanGraphs updates after that.
+
+### How the FanGraphs pages are read
+
+The leaderboard is a Next.js app that server-renders its dataset into a
+`__NEXT_DATA__` script tag, so a saved page already contains the numbers. No
+request is constructed and nothing is scraped out of the rendered table.
+
+Each row carries `xMLBAMID`, which both sides key on — so the join is exact and
+there is no name matching at all. That removed the ~220 name-based joins the RTF
+path needed, which was where every join error so far came from.
+
+The embedded payload holds 475 fields per player, far more than the columns a
+free account displays, so the script reads the rendered table's `data-col-id`
+attributes and takes only those fields. Change the columns on the leaderboard and
+the script follows; it never reaches past what was on screen. A few internal ids
+differ from their header text (`Defense` is shown as `Def`, `BaseRunning` as
+`BsR`) and are mapped in `COL_ID_ALIAS`.
+
+`merge_fangraphs.py` still reads `.rtf` and `.rtfd` pastes if you ever need to
+fall back to copying by hand.
 
 ## Getting the FanGraphs exports
 

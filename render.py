@@ -889,16 +889,15 @@ SHADE_KEY = """
     <span class="sw" style="background:var(--cool)"></span> young / low
     <span class="sw" style="background:var(--warm)"></span> old / high
   </div>
-  <p>Cutoffs are percentiles within a player's own group. Position players,
-     starters (10+ GS) and relievers each get their own distribution, so a
-     reliever's games are never compared against a starter's. Percentiles rather
-     than standard deviations because WAR, IP and PA are all right skewed, which
-     makes a fixed sd cutoff mean something different on every column.
-     Distributions come from players clearing a playing-time bar (100 PA, 30 IP
-     for starters, 15 IP for relievers) so short samples do not move the
-     reference points &mdash; but everyone is shaded against them, short samples
-     included. Age and &Delta; use cool and warm rather than good and bad, since
-     neither tail is inherently better.</p>
+  <p>Green is good and red is bad. Blue and tan mark the ends of columns where
+     neither end is better &mdash; age, and the gap between the two WARs.</p>
+  <p>Each group is measured against itself. Hitters, starters and relievers get
+     separate cutoffs, so a reliever's 65 games aren't held up against a
+     starter's 31. The cutoffs are percentiles rather than standard deviations,
+     because WAR and innings pile up near zero and trail off, and a fixed
+     deviation from the mean lands somewhere different on every column. Players
+     under 100 PA or 30 innings don't help set the cutoffs, but they are coloured
+     against them.</p>
 """.format(inner=CUT_INNER, outer=CUT_OUTER)
 
 
@@ -1201,38 +1200,42 @@ def render(rows, season, out_path, shade=True):
   {shadekey}
   <h2>Sources</h2>
   {freshnote}
-  <p><strong>Baseball Reference</strong> supplies bWAR, OPS+, ERA+ and team. Player
-     names and the bWAR figures link to their B-Ref pages. If you care about baseball
-     statistics at all, a <a href="https://www.baseball-reference.com/" target="_blank" rel="noopener">B-Ref
-     subscription</a> is the single best money you can spend.</p>
-  <p><strong>FanGraphs</strong> is where fWAR and wRC+ come from, and where I do most of my
-     actual work. The fWAR column links straight to each player's FanGraphs page &mdash;
-     please use it, and please
+  <p>bWAR, OPS+ and ERA+ come from <strong>Baseball Reference</strong>. Player names
+     and bWAR figures link back to their pages. Go
+     <a href="https://www.baseball-reference.com/" target="_blank" rel="noopener">subscribe</a>.</p>
+  <p>fWAR, wRC+, ERA, FIP and the rest come from <strong>FanGraphs</strong>, which is
+     where I do most of my work anyway. The fWAR column links to each player's page
+     &mdash; use it, and
      <a href="https://www.fangraphs.com/memberships" target="_blank" rel="noopener">become a member</a>.
-     FanGraphs is reader-funded and worth every cent.</p>
-  <p>Positions and birth dates come from the MLB Stats API. Player ID crosswalk from the
-     <a href="https://github.com/chadwickbureau/register" target="_blank" rel="noopener">Chadwick Bureau register</a>.
-     Age is years and whole months as of the data pull, months zero padded: 25.01 is
-     twenty-five years and one month, 25.11 is eleven months. That is current age, not
-     the June 30 "baseball age" B-Ref and FanGraphs display, so it can read a year
-     higher for anyone with a summer birthday.</p>
-  <p>One row per player per team, so a traded player appears under both clubs with his
-     stint line rather than his season line.</p>
+     None of this exists without them.</p>
+  <p>Positions and birth dates come from the MLB Stats API. The player ID crosswalk is
+     the <a href="https://github.com/chadwickbureau/register" target="_blank" rel="noopener">Chadwick Bureau register</a>.</p>
+  <p>Age is years and months, with months zero padded: 25.01 is twenty-five years and
+     one month, 25.11 is eleven months. It is age today, not the June 30 age B-Ref and
+     FanGraphs list, so summer birthdays read a year higher here.</p>
+  <p>One row per player per team. A traded player shows up under both clubs with what
+     he did for each, not his season line.</p>
   <ul class="links">
     <li><a href="https://blogs.fangraphs.com/" target="_blank" rel="noopener">FanGraphs &rarr;</a></li>
     <li><a href="https://www.fangraphs.com/leaders/major-league" target="_blank" rel="noopener">FanGraphs leaderboards &rarr;</a></li>
     <li><a href="https://www.baseball-reference.com/leagues/MLB-leaders.shtml" target="_blank" rel="noopener">B-Ref leaders &rarr;</a></li>
   </ul>
+  <h2>Tell me I'm wrong</h2>
+  <p>I want the feedback. Corrections first &mdash; if a number looks off or a player is
+     listed at the wrong position, tell me and I'll fix it. Criticism of the method is
+     just as welcome: the ace criteria in particular are a first pass and I already know
+     they let a few people through. Feature requests, arguments, praise if you're feeling
+     generous. Email is the best way to reach me.</p>
+
   <h2>Tip jar</h2>
   <div class="tip">
     <div>
       <p>If this saves you some tab-switching, you can
          <a href="{venmo}" target="_blank" rel="noopener"><strong>send a few dollars on Venmo</strong></a>.
-         Here is exactly where it goes: first to subscriptions for the analytics tools
-         this thing is built on, then to coffee while I work on silly baseball nerd
-         projects, and <strong>half of whatever comes in after that goes to FanGraphs</strong>.
-         They do the hard part.</p>
-      <p style="margin-bottom:0">No obligation whatsoever. The page is free and will stay free.</p>
+         Where it goes, in order: subscriptions to the tools this is built on, then coffee
+         while I work on silly baseball nerd projects, and then
+         <strong>half of whatever is left goes to FanGraphs</strong>. They do the hard part.</p>
+      <p style="margin-bottom:0">Nobody owes me anything. The page is free and stays free.</p>
     </div>
     {qr}
   </div>
@@ -1241,9 +1244,8 @@ def render(rows, season, out_path, shade=True):
   <p>To FanGraphs and Baseball Reference: this is a personal lookup tool, built because
      I got tired of opening four tabs. I respect your work too much to republish it
      against your wishes. If you'd prefer this come down, just let me know and I will
-     take it offline as soon as I see the email. And if your email gets lost in my
-     inbox accidentally, you can also easily DM me on Twitter or use Google to find
-     my phone number.</p>
+     take it offline as soon as I see the email. And if your email gets lost in my inbox
+     accidentally, you can also DM me on Twitter or use Google to find my phone number.</p>
   <p>{contact}</p>
   <p>Built {generated}. Not affiliated with MLB, FanGraphs, or Baseball Reference.</p>
 </div></footer>
