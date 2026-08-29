@@ -8,3 +8,7 @@ sources.json
 *.rtfd
 *.rtf
 fg/
+*.icloud
+.*.icloud
+* 2.*
+fg/
