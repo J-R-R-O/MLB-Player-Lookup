@@ -25,6 +25,7 @@ import io
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from collections import defaultdict
 
@@ -43,7 +44,7 @@ UA = "mlbtable/0.1 (personal lookup table)"
 # which is the correct failure mode: a new/renamed franchise shows up visibly
 # rather than silently vanishing.
 TEAMS = {
-    "ARI": "Arizona Diamondbacks", "ATL": "Atlanta Braves",
+    "ARI": "Arizona Diamondbacks", "ATL": "Atlanta",
     "BAL": "Baltimore Orioles", "BOS": "Boston Red Sox",
     "CHC": "Chicago Cubs", "CHW": "Chicago White Sox",
     "CIN": "Cincinnati Reds", "CLE": "Cleveland Guardians",
@@ -77,8 +78,19 @@ def fetch(url, cache_path=None, use_cache=False):
 
     sys.stderr.write("  fetch  {}\n".format(url.split("?")[0]))
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        raw = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read()
+    except urllib.error.URLError as e:
+        # python.org builds of Python ship without root certificates until
+        # "Install Certificates.command" is run, so every HTTPS fetch fails on a
+        # fresh Mac. macOS's own curl uses the system keychain, so hand it off.
+        if "CERTIFICATE_VERIFY_FAILED" not in str(e):
+            raise
+        import subprocess
+        sys.stderr.write("         (Python has no SSL certificates; using curl)\n")
+        raw = subprocess.run(["/usr/bin/curl", "-fsSL", "--max-time", "300",
+                              "-A", UA, url], check=True, capture_output=True).stdout
     text = raw.decode("utf-8", errors="replace")
 
     if cache_path:
@@ -103,17 +115,31 @@ def num(value, cast=float):
 
 # ---------------------------------------------------------------- B-Ref
 
-def load_war(text, season, kind):
+def load_war(text, season, kind, prior=None):
     """
     Stream a war_daily file, keeping only the requested season.
 
     Returns {(mlbam, team, stint): row_dict}. One row per player-team-stint,
     which is how B-Ref stores it -- a traded player has two rows.
+
+    If `prior` is given, career totals from every season before this one are
+    accumulated into it on the same pass. The file already carries every year
+    back to 1871 and we were throwing all of it away; rookie eligibility is
+    defined by exactly those totals.
     """
     out = {}
     reader = csv.DictReader(io.StringIO(text))
     for r in reader:
-        if num(r.get("year_ID"), int) != season:
+        yr = num(r.get("year_ID"), int)
+        if prior is not None and yr is not None and yr < season:
+            mid = num(r.get("mlb_ID"), int)
+            if mid is not None:
+                acc = prior.setdefault(mid, {"PA": 0, "IPouts": 0})
+                if kind == "bat":
+                    acc["PA"] += num(r.get("PA"), int) or 0
+                else:
+                    acc["IPouts"] += num(r.get("IPouts"), int) or 0
+        if yr != season:
             continue
         team = (r.get("team_ID") or "").strip()
         if team in COMBINED_CODES:
@@ -164,6 +190,7 @@ def load_people(season, cache_dir, use_cache):
         people[int(pid)] = {
             "pos": (p.get("primaryPosition") or {}).get("abbreviation") or "",
             "birth": p.get("birthDate") or None,
+            "country": (p.get("birthCountry") or "").strip(),
         }
     return people
 
@@ -202,28 +229,40 @@ def precise_age(birth_iso, asof):
 # ---------------------------------------------------------------- Chadwick
 
 def load_fangraphs_ids(cache_dir, use_cache):
-    """MLBAM id -> FanGraphs id. Used for player-page links and the later join."""
-    ids = {}
+    """
+    MLBAM id -> (FanGraphs id, played in NPB).
+
+    The register carries key_npb alongside the other ids, so Japanese
+    professional service comes free. KBO, CPBL and Serie Nacional have no
+    equivalent column and would need a hand-kept list.
+    """
+    ids, npb = {}, set()
     for shard in CHADWICK_SHARDS:
         text = fetch(CHADWICK.format(shard=shard),
                      os.path.join(cache_dir, "chadwick_{}.csv.gz".format(shard)),
                      use_cache)
         for r in csv.DictReader(io.StringIO(text)):
             mlbam = num(r.get("key_mlbam"), int)
+            if mlbam is None:
+                continue
             fg = (r.get("key_fangraphs") or "").strip()
-            if mlbam is not None and fg and fg.upper() != "NULL":
+            if fg and fg.upper() != "NULL":
                 ids[mlbam] = fg
-    return ids
+            n = (r.get("key_npb") or "").strip()
+            if n and n.upper() != "NULL":
+                npb.add(mlbam)
+    return ids, npb
 
 
 # ---------------------------------------------------------------- assembly
 
 def build(season, cache_dir, use_cache):
     sys.stderr.write("Baseball Reference\n")
+    prior = {}
     bat = load_war(fetch(BREF_BAT, os.path.join(cache_dir, "war_bat.txt.gz"),
-                         use_cache), season, "bat")
+                         use_cache), season, "bat", prior)
     pitch = load_war(fetch(BREF_PITCH, os.path.join(cache_dir, "war_pitch.txt.gz"),
-                           use_cache), season, "pitch")
+                           use_cache), season, "pitch", prior)
 
     sys.stderr.write("MLB StatsAPI\n")
     try:
@@ -235,10 +274,10 @@ def build(season, cache_dir, use_cache):
 
     sys.stderr.write("Chadwick Bureau\n")
     try:
-        fg_ids = load_fangraphs_ids(cache_dir, use_cache)
+        fg_ids, npb_ids = load_fangraphs_ids(cache_dir, use_cache)
     except Exception as exc:
         sys.stderr.write("  WARN crosswalk unavailable ({}); no FG links\n".format(exc))
-        fg_ids = {}
+        fg_ids, npb_ids = {}, set()
 
     # Union of every player-team-stint appearing in either file. A pitcher who
     # batted appears in both; B-Ref's total WAR is batting + pitching, so the
@@ -304,6 +343,16 @@ def build(season, cache_dir, use_cache):
             "teams_season": "/".join(teams_this_season),
             "bbref_id": base.get("bbref_id", ""),
             "fangraphs_id": fg_ids.get(mlbam, ""),
+            "birth_country": people.get(mlbam, {}).get("country", ""),
+            "npb": "1" if mlbam in npb_ids else "",
+            # MLB's rookie rule: under 130 career at-bats or 50 innings before
+            # this season, plus under 45 pre-September active roster days. The
+            # roster-days clause is not in any feed here, so a handful of
+            # September callups from last year will be wrong either way.
+            # Plate appearances stand in for at-bats -- the file has no AB
+            # column -- which makes the bar slightly stricter than the rule.
+            "rookie": "1" if (prior.get(mlbam, {}).get("PA", 0) < 130
+                              and prior.get(mlbam, {}).get("IPouts", 0) < 150) else "",
         })
 
     rows.sort(key=lambda r: (r["team_name"], r["name"]))
@@ -315,7 +364,7 @@ COLUMNS = ["mlbam_id", "name", "team", "team_name", "lg", "pos",
            "fWAR", "bWAR", "avgWAR", "WAR162", "wRC_plus", "OPS_plus",
            "OPS", "ERA", "ERA_plus", "FIP", "xFIP", "WPA", "OAA",
            "bWAR_bat", "bWAR_pitch", "bWAR_season", "n_teams", "teams_season",
-           "bbref_id", "fangraphs_id"]
+           "bbref_id", "fangraphs_id", "birth_country", "npb", "rookie"]
 
 
 def write_csv(rows, path):

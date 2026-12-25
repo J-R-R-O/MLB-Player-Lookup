@@ -12,3 +12,5 @@ fg/
 .*.icloud
 * 2.*
 fg/
+logs/
+venmo_qr.png

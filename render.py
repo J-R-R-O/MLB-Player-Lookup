@@ -63,6 +63,67 @@ POS_WORDS = {
     "UTIL": "util utility",
 }
 
+# Search vocabulary for teams: nicknames, cities, states, regions, and themes.
+# Written per team so each entry reads as one thought.
+#
+# Atlanta appears without a nickname anywhere on this page. Cleveland changed
+# theirs; Atlanta has not. See the footer.
+TEAM_WORDS = {
+    "ARI": "arizona diamondbacks dbacks d-backs snakes phoenix az southwest desert "
+           "animal animals expansion dome retractable bandbox",
+    "ATL": "atlanta georgia ga south southeast dixie original16",
+    "BAL": "baltimore orioles os birds bird birdie birdies maryland md "
+           "animal animals wings flight east coast original16",
+    "BOS": "boston red sox redsox bosox massachusetts mass ma new england "
+           "northeast east coast original16 fenway bandbox",
+    "CHC": "chicago cubs cubbies northside wrigley illinois il midwest great lakes "
+           "animal animals original16 bandbox",
+    "CHW": "chicago white sox whitesox chisox southside illinois il midwest great lakes "
+           "original16",
+    "CIN": "cincinnati reds redlegs ohio oh midwest original16 bandbox",
+    "CLE": "cleveland guardians ohio oh midwest great lakes original16",
+    "COL": "colorado rockies denver co mountain west expansion coors bandbox",
+    "DET": "detroit tigers michigan mi midwest great lakes animal animals original16",
+    "HOU": "houston astros texas tx south southwest flight space dome retractable",
+    "KCR": "kansas city royals kc missouri mo kansas ks midwest",
+    "LAA": "los angeles angels anaheim la california ca west coast socal wings flight",
+    "LAD": "los angeles dodgers la california ca west coast socal original16 "
+           "pitcher park pitchers park",
+    "MIA": "miami marlins florida fl south southeast expansion dome retractable "
+           "animal animals pitcher park pitchers park",
+    "MIL": "milwaukee brewers brew crew wisconsin wi midwest great lakes "
+           "dome retractable",
+    "MIN": "minnesota twins minneapolis st paul mn midwest great lakes original16",
+    "NYM": "new york mets queens ny northeast new england east coast expansion pitcher park pitchers park",
+    "NYY": "new york yankees bronx bombers pinstripes ny northeast new england east coast original16 "
+           "bandbox",
+    "ATH": "athletics as a's oakland sacramento sac las vegas vegas nevada nv "
+           "california ca bay area bay west coast original16",
+    "OAK": "athletics as a's oakland sacramento sac las vegas vegas nevada nv "
+           "california ca bay area bay west coast original16",
+    "PHI": "philadelphia phillies phils pennsylvania pa northeast east coast new england "
+           "original16 bandbox",
+    "PIT": "pittsburgh pirates bucs buccos pennsylvania pa midwest original16 "
+           "pitcher park pitchers park",
+    "SDP": "san diego padres friars california ca west coast socal expansion "
+           "pitcher park pitchers park",
+    "SEA": "seattle mariners ms washington wa pacific northwest pnw west coast expansion "
+           "dome retractable pitcher park pitchers park",
+    "SFG": "san francisco giants sf sanfran frisco the city california ca bay area bay "
+           "west coast norcal original16 pitcher park pitchers park",
+    "STL": "st louis saint louis cardinals cards redbirds birds bird birdie birdies "
+           "missouri mo illinois il midwest animal animals wings flight original16",
+    "TBR": "tampa bay rays devil rays florida fl south southeast expansion "
+           "animal animals wings dome",
+    "TEX": "texas rangers arlington dallas fort worth tx south southwest "
+           "dome retractable bandbox",
+    "TOR": "toronto blue jays bluejays bj jays birds bird birdie birdies ontario canada cn "
+           "canadian great lakes northeast new england animal animals wings flight "
+           "dome retractable",
+    "WSN": "washington nationals nats dc district columbia northeast east coast "
+           "expansion",
+}
+
 DIVISIONS = {
     "ALE": ["BAL", "BOS", "NYY", "TBR", "TOR"],
     "ALC": ["CHW", "CLE", "DET", "KCR", "MIN"],
@@ -154,6 +215,91 @@ def mark_aces(rows):
     return n
 
 
+LEADER_N = 10          # per league, for the Cy Young and RotY groups
+CY_MIN_IP = 10.0       # last year's vote-getters drop off below this
+
+
+def read_awards(path="awards.csv"):
+    """Prior-season award voting, by name. Columns: year,award,league,player."""
+    out = defaultdict(list)
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                who = norm_key(row.get("player") or "")
+                award = (row.get("award") or "").strip().lower()
+                if who and award:
+                    out[award].append(who)
+    except OSError:
+        pass
+    return out
+
+
+def mark_groups(rows):
+    """
+    Award-shaped search groups.
+
+    Leaders are taken per league rather than league-wide: the ten best pitchers
+    in baseball are not the ten a Cy Young ballot chooses from, and in a lopsided
+    year that would hand one league most of the list.
+
+    Stints are aggregated so a traded player is ranked on his season.
+    """
+    awards = read_awards()
+    tally = {}
+    for r in rows:
+        pid = r["mlbam_id"]
+        t = tally.setdefault(pid, {"war": 0.0, "ip": 0.0, "pa": 0.0,
+                                   "lg": "", "rows": []})
+        t["war"] += fnum(r.get("avgWAR")) or 0.0
+        t["ip"] += fnum(r.get("IP")) or 0.0
+        t["pa"] += fnum(r.get("PA")) or 0.0
+        # League straight from the division table: _grp is not built until
+        # after this runs, and reading it here left every league blank, which
+        # silently emptied the per-league leader lists.
+        t["lg"] = t["lg"] or TEAM_DIV.get(r.get("team", ""), "")[:2] or (r.get("lg") or "")
+        t["rows"].append(r)
+
+    def top_per_league(pool, n=LEADER_N):
+        picked = set()
+        for lg in ("AL", "NL"):
+            ranked = sorted((p for p in pool if tally[p]["lg"] == lg),
+                            key=lambda p: -tally[p]["war"])
+            picked.update(ranked[:n])
+        return picked
+
+    pitchers = [p for p, t in tally.items()
+                if t["ip"] > 0 and any(x.get("_plabel") for x in t["rows"])]
+    cy = top_per_league(pitchers)
+    # Last year's ballot, for comparison -- but only while they are still
+    # pitching. Someone who got votes and then blew out an elbow is not part of
+    # this year's conversation.
+    prior_cy = set(awards.get("cy", []))
+    if prior_cy:
+        for pid, t in tally.items():
+            if norm_key(t["rows"][0]["name"]) in prior_cy and t["ip"] >= CY_MIN_IP:
+                cy.add(pid)
+
+    rookies = [p for p, t in tally.items() if t["rows"][0].get("rookie") == "1"]
+    roty = top_per_league(rookies)
+
+    for pid, t in tally.items():
+        extra = []
+        if pid in cy:
+            extra.append("cy cyyoung cy young")
+        if t["rows"][0].get("rookie") == "1":
+            extra.append("rookie rookies")
+        if pid in roty:
+            extra.append("roty rookie of the year")
+        if t["rows"][0].get("npb") == "1":
+            extra.append("npb japan japanese nippon")
+        country = (t["rows"][0].get("birth_country") or "").strip()
+        if country:
+            extra.append(country.lower())
+        for r in t["rows"]:
+            r["_groups"] = " ".join(extra)
+    return len(cy), len(rookies), len(roty)
+
+
 def read_aliases(path="search_aliases.csv"):
     """
     Hand-added search terms, keyed to a player name.
@@ -226,6 +372,8 @@ VIEWS = {
             "era", "erap", "fip", "xfip", "kpctp", "bbpctp", "lob", "hr9", "wpa"],
     "all": ["team", "pos", "age", "g", "pa", "ip", "fwar", "bwar", "delta",
             "avg", "wrc", "opsp", "era", "erap"],
+    "rookie": ["team", "pos", "age", "g", "pa", "ip", "fwar", "bwar", "delta",
+               "avg", "wrc", "opsp", "era", "erap", "fip"],
 }
 BUCKET_MIN = {"bat": ("PA", 100), "sp": ("IP", 30), "rp": ("IP", 15)}
 
@@ -394,6 +542,15 @@ h1 .season { color:var(--teal); font-weight:700; }
 #cols .act button { font:inherit; font-size:12px; background:none; border:none; padding:0;
   color:var(--teal); cursor:pointer; text-decoration:underline; }
 .hint { font-size:12px; color:var(--muted); }
+.try { display:flex; gap:5px; align-items:center; flex-wrap:wrap; margin-top:7px;
+  font-size:12px; color:var(--muted); }
+.try button { font:inherit; font-size:12px; padding:2px 8px; cursor:pointer; color:var(--teal);
+  background:none; border:1px dashed var(--rule-strong); border-radius:4px; }
+.try button:hover { border-color:var(--teal); border-style:solid; }
+#empty { margin:28px 0; font-size:14px; color:var(--muted); }
+#empty[hidden] { display:none; }
+#empty button { font:inherit; color:var(--teal); background:none; border:none; padding:0;
+  cursor:pointer; text-decoration:underline; }
 kbd { font:11px/1 ui-monospace,monospace; border:1px solid var(--rule-strong);
   border-bottom-width:2px; border-radius:3px; padding:2px 4px; background:var(--paper); }
 
@@ -469,7 +626,11 @@ a.revealed { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:
      name pinned matters more than keeping the headers pinned -- you can infer
      a column, you cannot infer whose row you are reading. */
   main { padding:0 0 40px; max-width:none; overflow-x:auto; }
-  table { width:max-content; min-width:100%; }
+  /* width:max-content only. min-width:100% used to force the table out to the
+     full viewport, and with few columns showing, all that slack landed in the
+     name cell -- a narrow table with a huge blank name column. Letting it size
+     to its content leaves empty space to the right instead, which is correct. */
+  table { width:max-content; }
   thead th, tr.team th { position:static; }
   /* the name header still pins horizontally so it stays over its column, but
      top:auto stops it inheriting the vertical offset and floating mid-table */
@@ -482,9 +643,19 @@ a.revealed { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:
   .credit strong { display:inline; }
   .about { font-size:11.5px; }
   .views { margin-top:8px; }
-  .views button { font-size:12.5px; padding:9px 4px; }
+  /* one swipeable row each instead of three wrapped rows of chips, which ate
+     a third of a phone screen under a sticky header */
+  .chips, .try { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none;
+    -webkit-overflow-scrolling:touch; }
+  .chips::-webkit-scrollbar, .try::-webkit-scrollbar { display:none; }
+  .chips button, .try button { flex:none; }
+  .try .hint { display:none; }
+  #empty { padding:0 11px; }
+  .views button { font-size:12.5px; padding:7px 4px; line-height:1.2; }
   .controls { margin-top:7px; gap:7px; }
-  #q { padding:7px 9px; font-size:16px; }   /* 16px stops iOS zooming on focus */
+  #q { padding:7px 9px; font-size:16px; flex-basis:150px; }   /* 16px stops iOS zooming on focus */
+  .chips { margin-top:6px; }
+  .try { margin-top:6px; }
   .colbtn { padding:6px 9px; font-size:12px; }
   body { font-size:13.5px; }
   tbody td, thead th { padding:4px 6px; }
@@ -518,14 +689,26 @@ const count = document.getElementById('count');
 const TOTAL = rows.length;
 
 function norm(s){ return s.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').toLowerCase(); }
-rows.forEach(r => r.dataset.hay = norm(r.dataset.search));
+// padded with spaces so short terms can be matched as whole words
+rows.forEach(r => r.dataset.hay = ' ' + norm(r.dataset.search).replace(/\\s+/g,' ') + ' ');
+
+// Terms of three characters or fewer match whole words only. As substrings they
+// are useless: "il" sits inside dozens of names and "kc" turns up in Miami.
+// Longer terms stay substrings so "catch" still finds catchers.
+function hasTerm(hay, t){
+  return t.length <= 3 ? hay.indexOf(' ' + t + ' ') !== -1 : hay.indexOf(t) !== -1;
+}
 
 let roleFilter = null, grpFilter = '', proleFilter = '';
 function filter(){
-  const term = norm(q.value.trim());
+  // Commas mean AND: "NL, twin" is both, not either. Splitting on comma rather
+  // than space keeps multi-word terms whole -- "great lakes" and "rookie of the
+  // year" have to survive as phrases.
+  const terms = q.value.split(',').map(t => norm(t.trim())).filter(Boolean);
+  const term = terms.join(',');
   let shown = 0;
   rows.forEach(r => {
-    const hit = (!term || r.dataset.hay.includes(term)) &&
+    const hit = (!terms.length || terms.every(t => hasTerm(r.dataset.hay, t))) &&
                 (!roleFilter || r.dataset.roles.includes(roleFilter)) &&
                 (!grpFilter || r.dataset.grp.split(' ').includes(grpFilter)) &&
                 (!proleFilter || r.dataset.roles.split(' ').includes(proleFilter));
@@ -537,9 +720,18 @@ function filter(){
       el = el.nextElementSibling;
     }
     tr.hidden = n === 0;
+    // the tally follows the filter: "4 of 59" is what you are looking at
+    const tally = tr.querySelector('.tally');
+    if (tally) {
+      if (!tally.dataset.total) tally.dataset.total = tally.textContent;
+      const all = parseInt(tally.dataset.total, 10);
+      tally.textContent = n === all ? tally.dataset.total : n + ' of ' + all;
+    }
   });
   count.textContent = (term || roleFilter || grpFilter || proleFilter)
     ? shown + ' of ' + TOTAL : TOTAL + ' players';
+  document.getElementById('empty').hidden = shown !== 0;
+  syncURL();
 }
 q.addEventListener('input', filter);
 document.addEventListener('keydown', e => {
@@ -636,7 +828,7 @@ panel.querySelectorAll('button[data-all]').forEach(btn => {
     applyCols();
   });
 });
-const grpBtns = Array.from(document.querySelectorAll('.chips button'));
+const grpBtns = Array.from(document.querySelectorAll('.chips button[data-grp]'));
 grpBtns.forEach(b => b.addEventListener('click', () => {
   grpFilter = b.dataset.grp;
   grpBtns.forEach(o => o.setAttribute('aria-pressed', String(o === b)));
@@ -689,14 +881,77 @@ colBtn.addEventListener('click', () => {
 window.addEventListener('resize', setH);
 let startView = null;
 try { startView = localStorage.getItem('mlbview'); } catch(e){}
+
+// ---- shareable state ---------------------------------------------------
+// ?q=rookie%2C+NL&view=pit&grp=NLW -- so a filtered table can be linked to.
+// A link wins over whatever this browser last had saved.
+var urlReady = false;   // var: filter() can run before this line does
+function syncURL(){
+  if (!urlReady) return;
+  const p = new URLSearchParams();
+  if (q.value.trim()) p.set('q', q.value.trim());
+  const v = viewBtns.find(b => b.getAttribute('aria-pressed') === 'true');
+  if (v && v.dataset.view !== 'all') p.set('view', v.dataset.view);
+  if (grpFilter) p.set('grp', grpFilter);
+  if (proleFilter) p.set('role', proleFilter);
+  const s = p.toString();
+  history.replaceState(null, '', s ? '?' + s : location.pathname);
+}
+const params = new URLSearchParams(location.search);
+const linkView = params.get('view');
+if (linkView && VIEWS[linkView]) startView = linkView;
 if (startView && VIEWS[startView]) setView(startView);
 else { applyCols(); filter(); }
+if (params.has('grp')) { const hit = grpBtns.find(b => b.dataset.grp === params.get('grp')); if (hit) hit.click(); }
+if (params.has('role') && startView === 'pit') { const hit = proleBtns.find(b => b.dataset.prole === params.get('role')); if (hit) hit.click(); }
+if (params.has('q')) { q.value = params.get('q'); }
+urlReady = true;
+filter();
+
+document.querySelectorAll('.try button').forEach(b => b.addEventListener('click', () => {
+  q.value = b.textContent; filter(); q.focus();
+}));
+document.getElementById('clear').addEventListener('click', () => {
+  q.value = '';
+  setView('all');
+  const all = grpBtns.find(b => b.dataset.grp === ''); if (all) all.click();
+  filter(); q.focus();
+});
 """
 
 
 # ------------------------------------------------------------------ helpers
 
 VENMO = "https://venmo.com/u/JRROh"
+
+# Hover text for column headings. Short on purpose: the footer has the detail.
+HEAD_TIPS = {
+    "age_precise": "Age today, years.months (26.04 = 26 years 4 months)",
+    "G": "Games, batting or pitching, whichever is more",
+    "IP_G": "Innings per appearance",
+    "fWAR": "FanGraphs WAR. Click a value for the player's FanGraphs page",
+    "bWAR": "Baseball Reference WAR. Click a value for the player's B-Ref page",
+    "delta": "fWAR minus bWAR. Sorts by size of the gap, either direction",
+    "avgWAR": "Average of fWAR and bWAR",
+    "WAR162": "avgWAR per 162 team games",
+    "wRC_plus": "Weighted runs created, park and league adjusted. 100 is average",
+    "OPS_plus": "OPS, park and league adjusted. 100 is average",
+    "ISO": "Isolated power: SLG minus AVG",
+    "BB_pct": "Walk rate as a hitter",
+    "K_pct": "Strikeout rate as a hitter",
+    "K_pct_p": "Strikeout rate as a pitcher",
+    "BB_pct_p": "Walk rate as a pitcher",
+    "Def": "FanGraphs defensive runs, position adjusted",
+    "BsR": "FanGraphs baserunning runs",
+    "ERA_plus": "ERA, park and league adjusted. 100 is average, higher is better",
+    "FIP": "Fielding independent pitching: Ks, walks, HR",
+    "xFIP": "FIP with a league-average home run rate",
+    "HR9": "Home runs allowed per nine innings",
+    "LOB_pct": "Strand rate",
+    "WPA": "Win probability added",
+    "WPA_pos": "Positive win probability added only",
+    "OAA": "Outs above average (Statcast). Click for Savant",
+}
 
 
 def freshness(path="sources.json"):
@@ -725,6 +980,11 @@ def freshness(path="sources.json"):
     except ValueError:
         return "", 0
     days = (b.date() - f.date()).days
+    if b.date() >= datetime.date(b.year, 10, 1):
+        # The regular season is over and war_daily only carries regular-season
+        # games, so the gap between the two pulls no longer means anything.
+        return "Final {} regular-season numbers, pulled {}.".format(
+            b.year, b.strftime("%b %-d")), 0
     if days <= 0:
         return "Both sources pulled {}.".format(b.strftime("%b %-d"), ), 0
     return ("Baseball Reference figures are current to {}; FanGraphs figures "
@@ -775,6 +1035,8 @@ def fmt(v, dec=None):
     if f is None:
         return html.escape(str(v))
     out = "{:.{d}f}".format(f, d=dec)
+    if out.startswith("-") and float(out) == 0:
+        out = out[1:]                       # "-0.0" is rounding noise, not a sign
     # baseball convention: rate stats bounded by 1 lose the leading zero
     if dec == 3 and out.startswith(("0.", "-0.")):
         out = out.replace("0.", ".", 1)
@@ -950,6 +1212,7 @@ def render(rows, season, out_path, shade=True):
             r["_prole"], r["_plabel"] = "SP RP", "SP/RP"
 
     n_ace = mark_aces(rows)
+    n_cy, n_rook, n_roty = mark_groups(rows)
     overrides = read_overrides()
     aliases = read_aliases()
     seen_alias = set()
@@ -975,6 +1238,8 @@ def render(rows, season, out_path, shade=True):
         print("  {} position overrides applied from positions.csv".format(n_over))
     if n_ace:
         print("  {} starters flagged ACE".format(n_ace))
+    print("  {} rookies | {} in the Cy Young group | {} in the RotY group".format(
+        n_rook, n_cy, n_roty))
 
     # A row is a hitter, a pitcher, or both. Ohtani is both and shows up in
     # either view rather than being forced into one.
@@ -986,13 +1251,21 @@ def render(rows, season, out_path, shade=True):
             roles.append("pit")
         if r.get("_prole"):
             roles.extend(r["_prole"].split())
+        if r.get("rookie") == "1":
+            roles.append("rookie")
         r["_roles"] = " ".join(roles) or "bat"
         # League is derived from the division rather than read from the lg
         # column, so the two can never disagree and a blank lg cannot silently
         # empty out the AL/NL chips.
         div = TEAM_DIV.get(r.get("team", ""), "")
         lg = div[:2] if div else (r.get("lg") or "")
+        long_lg = "american league" if lg == "AL" else ("national league" if lg == "NL" else "")
+        long_div = {"E": "east", "C": "central", "W": "west"}.get(div[2:], "")
         r["_grp"] = "{} {}".format(lg, div).strip()
+        r["_grpwords"] = " ".join(x for x in (lg, div, long_lg,
+                                              "{} {}".format(lg, long_div) if long_div else "",
+                                              "{} {}".format(long_lg, long_div) if long_div else "")
+                                  if x)
 
     # derived so it can be sorted and shaded like any other column
     for r in rows:
@@ -1069,7 +1342,7 @@ def render(rows, season, out_path, shade=True):
                     cls, inner = cls + " delta flat", "&middot;"
                 else:
                     cls += " delta " + ("up" if d > 0.05 else ("down" if d < -0.05 else "flat"))
-                    inner = "{:+.1f}".format(d)
+                    inner = "{:+.1f}".format(d) if abs(d) >= 0.05 else "0.0"
 
             else:
                 # a pitcher's 0 PA and a hitter's blank IP are the same fact;
@@ -1092,9 +1365,10 @@ def render(rows, season, out_path, shade=True):
         extra = aliases.get(key, [])
         if extra:
             seen_alias.add(key)
-        search = "{} {} {} {} {} {}".format(r["name"], r.get("team", ""), shown_pos,
-                                            r.get("team_name", ""), pos_terms,
-                                            " ".join(extra))
+        search = " ".join([r["name"], r.get("team", ""), shown_pos,
+                           r.get("team_name", ""), pos_terms,
+                           TEAM_WORDS.get(r.get("team", ""), ""),
+                           r.get("_grpwords", ""), r.get("_groups", ""), " ".join(extra)])
         team_rows.append(
             '<tr class="p" data-search="{s}" data-roles="{roles}" data-grp="{grp}">{c}</tr>'.format(
                 s=html.escape(search, quote=True), roles=r["_roles"],
@@ -1102,9 +1376,11 @@ def render(rows, season, out_path, shade=True):
     flush()
 
     head_html = "".join(
-        '<th class="{cls} c-{sk}"{k}>{lab}</th>'.format(
+        '<th class="{cls} c-{sk}"{k}{tip}>{lab}</th>'.format(
             cls=cls, sk=sk, lab=lab,
-            k=(' data-key="{}" data-type="{}"'.format(sk, "text" if key == "name" else "num")
+            tip=(' title="{}"'.format(html.escape(HEAD_TIPS[key], quote=True))
+                 if key in HEAD_TIPS else ""),
+            k=(' data-key="{}" data-type="{}"'.format(sk, "text" if key in ("name", "team", "pos_display") else "num")
                if sk else ""))
         for key, lab, cls, sk, _d, _k, _o in cols)
 
@@ -1130,7 +1406,9 @@ def render(rows, season, out_path, shade=True):
         'Put one line in contact.txt and re-run render.py.</span>')
 
     have_fg = any(r.get("fWAR") for r in rows)
-    note = ("Updated from Baseball Reference and FanGraphs." if have_fg else
+    final = fresh_note.startswith("Final")
+    note = ("Final regular-season numbers." if final and have_fg else
+            "Updated from Baseball Reference and FanGraphs." if have_fg else
             "bWAR, OPS+ and ERA+ are live. fWAR and wRC+ are not loaded yet.")
 
     doc = """<!doctype html>
@@ -1151,10 +1429,11 @@ def render(rows, season, out_path, shade=True):
       <a href="https://twitter.com/BaseballPoli" target="_blank" rel="noopener">@BaseballPoli</a>
     </div>
   </div>
-  <p class="sub">Everyone who has appeared in a game this season, by team. {note}</p>
+  <p class="sub">Everyone who appeared in a {season} game, by team. {note}</p>
   <div class="views" role="group" aria-label="Player type">
     <button type="button" data-view="bat" aria-pressed="false">Position players</button>
     <button type="button" data-view="pit" aria-pressed="false">Pitchers</button>
+    <button type="button" data-view="rookie" aria-pressed="false">Rookies</button>
     <button type="button" data-view="all" aria-pressed="true">All players</button>
   </div>
   <div class="chips" role="group" aria-label="League and division">
@@ -1176,10 +1455,18 @@ def render(rows, season, out_path, shade=True):
     <button type="button" data-prole="RP">Relievers</button>
   </div>
   <div class="controls">
-    <input id="q" type="search" placeholder="Search a name, team, or position" autocomplete="off" spellcheck="false" aria-label="Search players">
+    <input id="q" type="search" placeholder="Name, team, or position" autocomplete="off" spellcheck="false" aria-label="Search players">
     <span class="count" id="count">&nbsp;</span>
     <button class="colbtn" id="colbtn" type="button" aria-expanded="false" aria-controls="cols">Columns</button>
     <span class="hint hide-sm"><kbd>/</kbd> to search &middot; click a heading to sort</span>
+  </div>
+  <div class="try" aria-label="Example searches">Try
+    <button type="button">rookie, NL</button>
+    <button type="button">cy young</button>
+    <button type="button">catcher, AL West</button>
+    <button type="button">great lakes</button>
+    <button type="button">npb</button>
+    <span class="hint">&middot; commas mean AND</span>
   </div>
   <div id="cols" hidden>{toggles}<div class="act">
     <button type="button" data-all="1">Show all</button>
@@ -1188,6 +1475,7 @@ def render(rows, season, out_path, shade=True):
   </div></div>
 </div></header>
 <main>
+<p id="empty" hidden>No players match. <button type="button" id="clear">Clear search and filters</button></p>
 <table>
 <thead><tr>{head}</tr></thead>
 <tbody>
@@ -1215,6 +1503,18 @@ def render(rows, season, out_path, shade=True):
      FanGraphs list, so summer birthdays read a year higher here.</p>
   <p>One row per player per team. A traded player shows up under both clubs with what
      he did for each, not his season line.</p>
+  <p>Rookie status is worked out from career totals before this season &mdash; under 130
+     plate appearances and under 50 innings. MLB's actual rule counts at-bats rather than plate
+     appearances and adds a 45-day active roster clause, neither of which is in any feed
+     I have, so a few September callups from last year will be on the wrong side of it.</p>
+  <p>The Cy Young group is the ten pitchers in each league with the most avgWAR, plus
+     everyone who got a Cy Young vote last season and has thrown at least ten innings
+     this one. Rookie of the Year is the ten rookies in each league with the most
+     avgWAR.</p>
+  <h2>About Atlanta</h2>
+  <p>You will not find the Atlanta club's nickname anywhere on this page, and searching
+     for it returns nothing. Cleveland changed theirs. Atlanta should too. Until they do,
+     they are Atlanta here.</p>
   <ul class="links">
     <li><a href="https://blogs.fangraphs.com/" target="_blank" rel="noopener">FanGraphs &rarr;</a></li>
     <li><a href="https://www.fangraphs.com/leaders/major-league" target="_blank" rel="noopener">FanGraphs leaderboards &rarr;</a></li>

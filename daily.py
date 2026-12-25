@@ -97,10 +97,52 @@ end run
 '''
 
 
+def git_push(season):
+    """
+    Commit and push, but only what the rebuild touched.
+
+    Deliberately narrow: `git add` names the two files a run can legitimately
+    change. A blanket `git add -A` at 4am would sweep up whatever else happens to
+    be sitting in the folder, which is how a stray file ends up published.
+
+    Authentication is whatever git already has -- set up an SSH key once and this
+    needs no secrets of its own. Nothing here reads or stores a credential.
+    """
+    stamp = time.strftime("%Y-%m-%d")
+    status = subprocess.run(["git", "status", "--porcelain", "index.html", "overlay.csv"],
+                            cwd=HERE, capture_output=True, text=True)
+    if not status.stdout.strip():
+        print("  nothing changed, nothing to push")
+        return True
+
+    for cmd in (["git", "add", "index.html", "overlay.csv"],
+                ["git", "commit", "-m", "Data refresh {}".format(stamp)],
+                ["git", "push"]):
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("  {} failed:\n{}".format(" ".join(cmd[:2]), (r.stderr or r.stdout).strip()))
+            return False
+    print("  pushed {}".format(stamp))
+    return True
+
+
+def notify(title, msg):
+    """Banner so a 4am run leaves some trace other than a log file."""
+    try:
+        subprocess.run(["osascript", "-e",
+                        'display notification "{}" with title "{}"'.format(
+                            msg.replace('"', "'"), title.replace('"', "'"))],
+                       capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
 def run(cmd, label):
     print("\n\033[1m{}\033[0m".format(label))
     r = subprocess.run(cmd, cwd=HERE)
     if r.returncode != 0:
+        if "--notify" in sys.argv:
+            notify("MLB lookup", "{} failed".format(label))
         sys.exit("\n{} failed (exit {}). Stopping.".format(label, r.returncode))
     return r.returncode
 
@@ -130,12 +172,22 @@ def fetch():
                      "Raise the delay in APPLESCRIPT and try again.".format(name, size))
         print("  saved {:,} bytes in {:.0f}s".format(size, time.time() - t0))
 
+    # Safari was pulled to the front to load the pages; put it back so a
+    # scheduled run does not leave it sitting on top of everything.
+    subprocess.run(["osascript", "-e", 'tell application "System Events" to '
+                    'set visible of process "Safari" to false'],
+                   capture_output=True)
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-fetch", action="store_true")
     ap.add_argument("--fetch-only", action="store_true")
     ap.add_argument("--season", type=int, default=2026)
+    ap.add_argument("--push", action="store_true",
+                    help="commit and push after a clean run (needs git auth already set up)")
+    ap.add_argument("--notify", action="store_true",
+                    help="post a macOS notification at the end (for scheduled runs)")
     args = ap.parse_args()
 
     if not args.skip_fetch:
@@ -157,10 +209,26 @@ def main():
     bad = subprocess.run([py, "validate.py", "--season", str(args.season)], cwd=HERE).returncode
     if bad:
         # A failed check means a wrong number, which is worse than a stale page.
+        if args.notify:
+            notify("MLB lookup", "Validation FAILED - page not rebuilt")
         sys.exit("\nValidation failed. index.html left untouched -- fix before publishing.")
 
     run([py, "render.py", "--season", str(args.season)], "Render")
+
+    if args.push:
+        print("\n\033[1mPublish\033[0m")
+        if git_push(args.season):
+            print("\n\033[1mDone.\033[0m Live.")
+            if args.notify:
+                notify("MLB lookup", "Rebuilt and published.")
+            return 0
+        if args.notify:
+            notify("MLB lookup", "Rebuilt OK but the push failed")
+        return 1
+
     print("\n\033[1mDone.\033[0m Review index.html, then commit and push.")
+    if args.notify:
+        notify("MLB lookup", "Rebuilt and validated. Ready to push.")
     return 0
 
 
